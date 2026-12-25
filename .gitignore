@@ -1,0 +1,20 @@
+# Only reviewed source and documentation belong in version control.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/archive_source.py
+!/bridge.ps1
+!/channel.py
+!/correction.py
+!/fast_batch.py
+!/fast_twenty.ps1
+!/finish.py
+!/side_check.py
+!/side_report.py
+!/side_signal.py
+!/verify_fast.py
+!/verify_runtime.py
+!/tests/
+/tests/*
+!/tests/test_*.py
