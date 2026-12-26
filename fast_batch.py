@@ -59,17 +59,20 @@ def profiles():
             for p in ('FJIC4000.xml', 'fjictwinGui.ini')}
 
 
-def progress(dest, batch):
-    """Only counts and the generated run ID belong in the progress stream."""
+def _counts(dest, batch):
     faces = tuple(batch['faces'])
     raw = sum('raw_saved' in r for r in faces)
     png = sum('png_saved' in r for r in faces)
-    print(json.dumps(dict(run=dest.name, mode=batch['mode'], state='saving',
-                          received=len(faces), raw=raw, png=png,
-                          pending_raw=len(faces)-raw, pending_png=len(faces)-png,
-                          pending_bytes=sum(r['bmp_bytes'] for r in faces
-                                            if 'raw_saved' not in r or 'png_saved' not in r))),
-          flush=True)
+    return dict(run=dest.name, mode=batch['mode'], state='saving',
+                received=len(faces), raw=raw, png=png,
+                pending_raw=len(faces)-raw, pending_png=len(faces)-png,
+                pending_bytes=sum(r['bmp_bytes'] for r in faces
+                                  if 'raw_saved' not in r or 'png_saved' not in r))
+
+
+def progress(dest, batch):
+    """Only counts and the generated run ID belong in the progress stream."""
+    print(json.dumps(_counts(dest, batch)), flush=True)
 
 
 def _timing(bridge, live):
@@ -86,14 +89,14 @@ def _timing(bridge, live):
                 disabled_sec=float(info['disabled_sec']) if live else None)
 
 
-def _correct(r, packed):
+def _correct(r, packed, demo=None):
     r['processing_at'] = clock()
     raw = zstd.decompress(packed)
     if len(raw) != r['bmp_bytes'] or sha(raw) != r['bmp_sha256']:
         raise ValueError('raw data mismatch')
     r['decoded_at'] = clock()
     r['source_pixels_sha256'] = _pixel_digest(raw)
-    result, info = correct(raw)
+    result, info = correct(raw) if demo is None else demo.correct(raw, r['n'])
     r.update(info)
     r['corrected_at'] = clock()
     r['pixel_crc'] = crc(result)
@@ -132,7 +135,8 @@ def _check_parent(mode, name):
         raise ValueError('Wrong parent acquisition')
 
 
-def run(mode, recording=None, *, source=None, resume_from=None):
+def run(mode, recording=None, *, source=None, resume_from=None, reserve=None,
+        on_progress=None, cancel=None):
     entered = clock()
     live = mode == 'ScanTwenty'
     synthetic = mode == 'Synthetic'
@@ -151,7 +155,28 @@ def run(mode, recording=None, *, source=None, resume_from=None):
         parent = dict(resume_from=resume_from, resume_strategy='full_reacquisition')
     archive = _bounded(RecordedSource, recording) if recording else None
     profile = _bounded(profiles) if live else ({'synthetic': 'fixture'} if synthetic else archive.profile_before)
-    dest = _bounded(storage.create_run, mode)
+    demo = None
+    if synthetic or (archive and recording.startswith('sim_')):
+        from gui_demo import DemoSource
+        if synthetic and isinstance(source, DemoSource):
+            demo = source
+            profile = demo.profile
+        elif archive and profile.get('synthetic') == DemoSource.VERSION:
+            demo = DemoSource(profile['scenario'], replay=True)
+    if reserve is None:
+        dest = _bounded(storage.create_run, mode)
+    else:
+        # The UI reserved this run before launch. start.json is exclusive even
+        # if the same launcher request arrives twice or a response was lost.
+        dest = _bounded(reserve)
+        storage._run(dest)
+        job = verify_fast.load(dest, 'job.json')
+        if (not dest.name.startswith(storage._PREFIX[mode] + '_') or job['run'] != dest.name
+                or job['mode'] != {'ScanTwenty': 'live', 'Synthetic': 'demo', 'Archive': 'replay'}[mode]
+                or job['recording'] != recording or job['synthetic'] is not (demo is not None)
+                or demo is not None and job['scenario'] != demo.scenario):
+            raise ValueError('Wrong reserved job')
+        storage._require(dest, storage.capacity(mode)['required'])
     batch = dict(mode=mode, directory=dest.name, issues=[], faces=[], app_enter=entered,
                  profile_before=profile, source_closed_ok=False, raw_complete=False,
                  transfer_and_write_complete=False, handoff_ready=False, **parent)
@@ -160,7 +185,7 @@ def run(mode, recording=None, *, source=None, resume_from=None):
     _bounded(storage.atomic_json, dest / 'start.json', dict(mode=mode, run=dest.name,
                                                           profile_before=profile, app_enter=entered, **parent))
     bridge = LocalRing() if live else (source if synthetic else archive)
-    monitor = SideCheck(dest)
+    monitor = demo.monitor if demo else SideCheck(dest, emit=(lambda _: None) if on_progress else None)
     faces = batch['faces']
     # One reference to the same compressed buffer per consumer. At most BATCH
     # events, each <= SLOT bytes; at most BATCH PNGs, each <= PNG_LIMIT bytes.
@@ -178,9 +203,29 @@ def run(mode, recording=None, *, source=None, resume_from=None):
             issue['capacity'] = str(exc)
         batch['issues'].append(issue)
 
-    def notify():
+    def notify(phase=None):
         with output_lock:
-            progress(dest, batch)
+            if on_progress is None:
+                progress(dest, batch)
+                return
+            snapshot = _counts(dest, batch)
+            if phase is None:
+                phase = 'saving' if received_done.is_set() or len(faces) == BATCH else 'receiving'
+                if not live and cancel is not None and cancel.is_set():
+                    phase = 'stopping'
+            warnings = {n for event in monitor.events for n in event['faces']}
+            warnings.update(f['face'] for f in monitor.failures if f.get('face'))
+            failures = {e['face'] for e in batch['issues']}
+            warnings.update(r['n'] for r in faces if r.get('angle_review') or r['id'] in failures)
+            warnings.update(n for group in batch.get('duplicate_content', []) for n in group)
+            check = batch.get('side_check', {})
+            for sheet in check.get('uncertain', []) + check.get('missing', []):
+                warnings.update((2 * sheet - 1, 2 * sheet))
+            try:
+                on_progress(dict(snapshot, phase=phase, warnings=sorted(warnings)))
+            except Exception:
+                # A detached window must not interrupt acquisition or saving.
+                pass
 
     def consume(kind, tasks, done):
         try:
@@ -193,7 +238,7 @@ def run(mode, recording=None, *, source=None, resume_from=None):
                     continue
                 try:
                     if kind == 'correct':
-                        png_jobs.put_nowait((r, _correct(r, data)))
+                        png_jobs.put_nowait((r, _correct(r, data, demo)))
                     else:
                         storage.save(dest, r, kind, data)
                         notify()
@@ -216,6 +261,9 @@ def run(mode, recording=None, *, source=None, resume_from=None):
     try:
         call(bridge.start, mode)
         for i in range(BATCH):
+            if not live and cancel is not None and cancel.is_set():
+                error('cancelled', i + 1)
+                break
             obj = call(bridge.get, i)
             if obj is None:
                 error('short batch', i + 1)
@@ -277,7 +325,8 @@ def run(mode, recording=None, *, source=None, resume_from=None):
             stop.set()
     if receipt_uncertain or stop.is_set():
         # Do not publish a manifest while a storage operation may be in flight.
-        print('保存待ち期限超過。確定記録を確認し、再給紙しないでください。', dest.name, flush=True)
+        if on_progress is None:
+            print('保存待ち期限超過。確定記録を確認し、再給紙しないでください。', dest.name, flush=True)
         return dest
     batch['workers_done'] = clock()
 
@@ -309,6 +358,8 @@ def run(mode, recording=None, *, source=None, resume_from=None):
                                     or batch['angle_review_faces'])
     batch['side_check'] = check
     batch['review_required'] = check['review_required']
+    if on_progress is not None:
+        notify('verifying')
     if batch['source_closed_ok']:
         start = batch['source']['start']
         for ev in monitor.events:
@@ -353,8 +404,11 @@ def run(mode, recording=None, *, source=None, resume_from=None):
     except Exception:
         batch['report_saved'] = False
         batch['review_required'] = check['review_required'] = True
-        print('閲覧用の結果を保存できませんでした。保存記録を確認してください。')
+        if on_progress is None:
+            print('閲覧用の結果を保存できませんでした。保存記録を確認してください。')
     _bounded(storage.atomic_json, dest / 'run.json', batch)
+    if on_progress is not None:
+        return dest
     print(json.dumps(dict(run=dest.name, mode=mode, raw_complete=batch['raw_complete'],
                           saved=batch['transfer_and_write_complete'], report=batch['report_saved'],
                           review=batch['review_required'],
@@ -374,10 +428,17 @@ def main():
     p = _Parser()
     p.add_argument('mode', choices=['Archive', 'ScanTwenty'])
     p.add_argument('--recording', help='Run ID for Archive mode')
+    p.add_argument('--gui-run', help=argparse.SUPPRESS)
     p.add_argument('--resume-from', help='Link a new, explicitly confirmed full batch to a previous run')
     args = p.parse_args()
     try:
-        dest = run(args.mode, args.recording, resume_from=args.resume_from)
+        gui = {}
+        if args.gui_run is not None:
+            if args.mode != 'ScanTwenty' or args.resume_from or not args.gui_run.startswith('scan_'):
+                raise ValueError('Unexpected GUI operation')
+            gui = dict(reserve=lambda: verify_fast.original(args.gui_run),
+                       on_progress=lambda row: print(json.dumps(row), flush=True))
+        dest = run(args.mode, args.recording, resume_from=args.resume_from, **gui)
         batch = _bounded(verify_fast.load, dest, 'run.json')
         return 0 if batch['transfer_and_write_complete'] and batch['report_saved'] else 2
     except storage.SpaceError as exc:

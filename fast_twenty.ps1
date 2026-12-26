@@ -2,9 +2,15 @@
 param(
  [Parameter(Mandatory=$true,ParameterSetName='Scan')][switch]$ScanTwenty,
  [Parameter(ParameterSetName='Scan')][string]$ResumeFrom,
+ [Parameter(ParameterSetName='Scan')][string]$GuiRun,
  [Parameter(Mandatory=$true,ParameterSetName='Archive')][string]$ReplayRun
 )
 $ErrorActionPreference='Stop'
+if($PSBoundParameters.ContainsKey('GuiRun') -and
+   (!$ScanTwenty -or $PSBoundParameters.ContainsKey('ResumeFrom') -or $GuiRun -cnotmatch '^scan_[0-9]{8}_[0-9]{6}_[0-9]{6}\z')){
+ [Console]::Error.WriteLine('Invalid reserved scan.')
+ exit 2
+}
 if($PSCmdlet.ParameterSetName -eq 'Archive' -and $ReplayRun -cnotmatch '^(scan|sim)_\d{8}_\d{6}_\d{6}\z'){
  [Console]::Error.WriteLine('Specify a local recording ID.')
  exit 2
@@ -49,6 +55,7 @@ try {
    if(!$ScanTwenty){Write-Output 'Check only. No feed. Profiles and runtime match.';return}
  }
  $operation=@(if($ScanTwenty){'ScanTwenty'}else{'Archive';'--recording';$ReplayRun})
+ if($GuiRun){$operation+=@('--gui-run',$GuiRun)}
  if($ResumeFrom){
    $operation+=@('--resume-from',$ResumeFrom)
    $env:FI_CONFIRMED_REACQUISITION=$ResumeFrom

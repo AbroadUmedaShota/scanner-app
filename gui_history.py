@@ -1,0 +1,222 @@
+"""Paged local history. Only a selected run goes through full image verification."""
+from html import escape
+import json
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QHBoxLayout, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
+
+import storage
+from gui_scope import RUN, guard_run
+from gui_tasks import Task
+from gui_theme import button, card, icon, label, set_kind
+
+_PAGE_SIZE = 8
+_ID_KEYS = ("project", "box", "book", "bundle")
+HISTORY_WARNING = "照合できない記録があります。再取込前に保存先と原稿を確認してください。"
+
+
+def _runs():
+    root = storage._root_path()
+    if not root.exists():
+        return [], False
+    visible = []
+    rejected = False
+    for folder in root.iterdir():
+        if RUN.fullmatch(folder.name):
+            try:
+                guard_run(folder)
+                visible.append(folder)
+            except ValueError:
+                # Warn about incomplete coverage without retaining any rejected identity.
+                rejected = True
+    return sorted(visible, key=lambda p: p.name.partition("_")[2], reverse=True), rejected
+
+
+def _metadata(folder, name):
+    try:
+        guard_run(folder)
+        path = folder / name
+        if storage._regular(path) <= 512 * 1024:
+            data = json.loads(path.read_bytes())
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _fields(folder):
+    job = _metadata(folder, "job.json")
+    fields = job.get("fields")
+    if (job.get("run") == folder.name and isinstance(fields, dict)
+            and all(isinstance(fields.get(key), str) and 0 < len(fields[key]) <= 64
+                    for key in (*_ID_KEYS, "operator"))):
+        return fields
+    return {}
+
+
+def _summary(folder):
+    run = _metadata(folder, "run.json")
+    if run.get("directory") != folder.name:
+        return "集計なし・要確認"
+    if run.get("source_closed_ok") is not True:
+        return "終了不明"
+    if run.get("raw_complete") is not True:
+        return "原画未確定"
+    if run.get("transfer_and_write_complete") is not True:
+        return "補正未確定"
+    if run.get("report_saved") is not True or run.get("review_required") is not False:
+        return "要確認"
+    return "保存記録あり"
+
+
+def _date(folder):
+    _, day, time, _ = folder.name.split("_")
+    return f"{day[:4]}/{day[4:6]}/{day[6:]}  {time[:2]}:{time[2:4]}:{time[4:]}"
+
+
+def duplicate(fields):
+    """Match the most recent acquisition independently of the current operator."""
+    unknown = 0
+    runs, rejected = _runs()
+    for folder in runs:
+        if folder.name.startswith("replay_"):
+            continue
+        previous = _fields(folder)
+        if not previous:
+            unknown += 1
+        elif all(previous[k].casefold() == fields[k].casefold() for k in _ID_KEYS):
+            text = f"同じ束　{_date(folder)}　{_summary(folder)}（未照合）"
+            return folder.name, text + ("\n" + HISTORY_WARNING if rejected else "")
+    if rejected:
+        return "", HISTORY_WARNING
+    return "", ("同じ束の記録なし" if not unknown else f"一致なし・識別情報のない記録が {unknown} 件あります")
+
+
+def history_page(index, *, include_warning=False):
+    runs, rejected = _runs()
+    index = min(index, max(0, (len(runs) - 1) // _PAGE_SIZE))
+    rows = []
+    for folder in runs[index * _PAGE_SIZE:(index + 1) * _PAGE_SIZE]:
+        fields = _fields(folder)
+        source = {"sim": "デモ", "scan": "実機", "replay": "再補正"}[folder.name.split("_")[0]]
+        identity = " / ".join(fields.get(key, "—") for key in _ID_KEYS[1:])
+        rows.append((folder.name, _date(folder), source, fields.get("project", "—"),
+                     identity, fields.get("operator", "—"), _summary(folder)))
+    page = rows, index, len(runs)
+    return (*page, HISTORY_WARNING if rejected else "") if include_warning else page
+
+
+class HistoryPage(QWidget):
+    openRequested = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("historyPage")
+        self.task = None
+        self.index = 0
+        self.ids = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(30, 20, 30, 22)
+        layout.setSpacing(14)
+        head = QHBoxLayout()
+        head.addWidget(label("実行履歴", "title"))
+        head.addStretch()
+        self.refresh = button("更新")
+        self.refresh.setObjectName("historyRefresh")
+        self.refresh.setIcon(icon("refresh"))
+        self.refresh.clicked.connect(lambda: self.load(0))
+        head.addWidget(self.refresh)
+        layout.addLayout(head)
+        body = card()
+        inside = QVBoxLayout(body)
+        inside.setContentsMargins(20, 18, 20, 18)
+        inside.setSpacing(12)
+        self.notice = label("保存時の集計を表示しています。実行を開くと、画像と記録を照合します。", "muted")
+        self.notice.setWordWrap(True)
+        inside.addWidget(self.notice)
+        self.table = QTableWidget(0, 6)
+        self.table.setObjectName("historyTable")
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setHorizontalHeaderLabels(["実行日時  ▾", "種類", "案件コード", "箱 / 冊子 / 束", "担当", "保存時の記録（未照合）"])
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(46)
+        self.table.setShowGrid(False)
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(78)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for i, width in enumerate((184, 80, 150, 160, 112, 186)):
+            self.table.setColumnWidth(i, width)
+            if i in (2, 3, 4):
+                header.setSectionResizeMode(i, QHeaderView.ResizeMode.Stretch)
+        self.table.cellActivated.connect(lambda *_: self._open())
+        self.table.itemSelectionChanged.connect(self._selected)
+        inside.addWidget(self.table, 1)
+        controls = QHBoxLayout()
+        self.count = label("", "muted")
+        controls.addWidget(self.count)
+        self.previous = button("前へ")
+        self.previous.setObjectName("historyPrevious")
+        self.previous.clicked.connect(lambda: self.load(self.index - 1))
+        self.next = button("次へ")
+        self.next.setObjectName("historyNext")
+        self.next.clicked.connect(lambda: self.load(self.index + 1))
+        controls.addWidget(self.previous)
+        controls.addWidget(self.next)
+        controls.addStretch()
+        self.open = button("画像と記録を確認", "primary")
+        self.open.setObjectName("historyOpen")
+        self.open.setIcon(icon("eye", "white"))
+        self.open.clicked.connect(self._open)
+        controls.addWidget(self.open)
+        inside.addLayout(controls)
+        layout.addWidget(body, 1)
+
+    def _selected(self):
+        self.open.setEnabled(self.task is None and 0 <= self.table.currentRow() < len(self.ids))
+
+    def _open(self):
+        if self.open.isEnabled():
+            self.openRequested.emit(self.ids[self.table.currentRow()])
+
+    def load(self, index=0):
+        if self.task is not None:
+            return
+        self.ids = []
+        self.table.setRowCount(0)
+        set_kind(self.notice, "muted")
+        self.notice.setText("実行記録を読み込んでいます…")
+        self.count.clear()
+        for control in (self.refresh, self.previous, self.next, self.open):
+            control.setEnabled(False)
+        self.task = Task(self, lambda _: history_page(max(0, index), include_warning=True), self._loaded)
+        self.task.start()
+
+    def _loaded(self):
+        task, self.task = self.task, None
+        self.refresh.setEnabled(True)
+        if task.error:
+            self.notice.setText("履歴を読み込めません。保存先とアクセス権を確認してから更新してください。")
+            return
+        rows, self.index, total, warning = task.result
+        set_kind(self.notice, "warning" if warning else "muted")
+        self.notice.setText(warning or ("実行を開くと画像と記録を照合します。中断した束は、再給紙の前に保存状態を確認してください。"
+                                        if rows else "実行履歴はまだありません。"))
+        self.ids = [row[0] for row in rows]
+        self.table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for col, value in enumerate(row[1:]):
+                item = QTableWidgetItem(value)
+                item.setToolTip(row[0] if col == 0 else f"<span>{escape(value)}</span>")
+                self.table.setItem(r, col, item)
+        offset = self.index * _PAGE_SIZE
+        count = f"{offset + 1}–{offset + len(rows)} / {total} 件" if total else "0 件"
+        self.count.setText("表示可能な履歴　" + count if warning else count)
+        self.previous.setEnabled(self.index > 0)
+        self.next.setEnabled(offset + len(rows) < total)
+        if rows:
+            self.table.selectRow(0)
+        self._selected()
