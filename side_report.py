@@ -1,5 +1,6 @@
 """Local result for a twenty-sheet scan. References the actual PNGs, without copying them."""
 from html import escape
+import storage
 from side_check import LABELS,ADVISORY,QUORUM
 
 STYLE="""
@@ -68,11 +69,14 @@ def render(dest,batch):
             <div class="duo">{show_face(first,'先に受信')}{show_face(last,'後に受信')}</div></section>""")
     scan=batch['mode']=='ScanTwenty'
     mode='実機スキャン' if scan else '保存画像による再生・給紙なし'
+    if batch['mode']=='Synthetic':mode='合成試験・給紙なし'
     notes=[]
     drawings=[r['n'] for r in batch['faces'] if r.get('angle_method')=='illustration_rules']
     angle_review=[r['n'] for r in batch['faces'] if r.get('angle_review')]
     def face_numbers(numbers):
         return '、'.join(str(n)+'面目' for n in numbers)
+    for group in batch['duplicate_content']:
+        notes.append('同じ内容を別の面として保存対象にしました。要確認　'+face_numbers(group))
     if angle_review:notes.append('紙端で補正。図や文字の傾きを要確認　'+face_numbers(angle_review))
     for key,text in [('order_review','転送順の確認'),('uncertain','判定保留・不一致'),('missing','取得できなかった組')]:
         if check[key]:notes.append(text+'　'+format_sheets(check[key]))
@@ -84,6 +88,16 @@ def render(dest,batch):
     elif check['review_required'] or angle_review:headline='確認が必要な原稿があります'
     else:headline='表裏逆転の警告はありません'
     note_text='　｜　'.join(notes)
+    inventory=[]
+    for n in range(1,41):
+        key=f"{(n+1)//2:02}_"+('front' if n%2 else 'back')
+        rec=faces.get(key,{})
+        raw=(f'<a href="raw/{key}.bmp.zst">原画</a>' if 'raw_saved' in rec else '未確定')
+        png=link(key,'補正画像') if rec else '未取得'
+        inventory.append(f'<tr><td>{n}</td><td>{key}</td><td>{raw}</td><td>{png}</td></tr>')
+    storage_summary=('全ファイル照合済み' if batch['transfer_and_write_complete'] else
+                     '原画照合済み・補正結果は未確定' if batch['raw_complete'] else
+                     '保存または取得終了が未確認。排紙と保存記録を照合し、再給紙しないでください。')
     html=f"""<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>表裏の確認｜{headline}</title>
     <style>{STYLE}</style></head><body><main><header><b>fi-6400　｜　原稿の表裏チェック</b><span>{mode}　・　{timing}</span></header>
     <h1>{headline}</h1><p>{len(rows)}組を判定しました。表裏逆転の疑いは{len(check['alerts'])}組です。</p>
@@ -95,5 +109,9 @@ def render(dest,batch):
     <tbody>{''.join(listing)}</tbody></table></div></section>
     <section><h2>判定の読み方</h2><p>同じ束の{QUORUM}枚以上で共通する紙の形と印刷番号の位置を、それぞれ基準にします。利用できる特徴が逆の組に警告を出します。特徴が足りないときは判定を保留します。</p>
     <p>本全体の向きや頁番号そのものは判定していません。全枚が同じ向きで裏返っている場合や、判別しづらい用紙では見逃すことがあります。警告で給紙を止めたり、画像を自動で入れ替えたりすることはありません。</p>
-    <nav><a href="run.json">処理と判定の記録</a><a href="source.log">受信記録</a></nav></section><footer>{escape(dest.name)}</footer></main></body></html>"""
-    with (dest/'side-check.html').open('x',encoding='utf8') as fp:fp.write(html)
+    <nav><a href="run.json">処理と判定の記録</a></nav></section>
+    <section><h2>保存結果</h2><p>{storage_summary}</p>
+    <p>原画は受信時のBMPを可逆圧縮したものです。表裏の名前は転送順からの推定です。</p>
+    <div class="wrap"><table><thead><tr><th>面</th><th>面ID</th><th>原画</th><th>補正</th></tr></thead>
+    <tbody>{''.join(inventory)}</tbody></table></div></section><footer>{escape(dest.name)}</footer></main></body></html>"""
+    storage.atomic_bytes(dest / 'side-check.html', html.encode('utf8'))

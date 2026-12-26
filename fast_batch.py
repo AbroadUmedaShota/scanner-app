@@ -1,207 +1,391 @@
-"""Exactly one 40-side batch. No implicit scan, retry, unbounded spool or transfer outside this PC."""
-import time
-app_enter=time.perf_counter()
-import argparse,datetime,hashlib,json,os,queue,shutil,threading,zlib
+"""One 40-side batch. Synthetic and archive inputs have no device path."""
+import argparse
+import hashlib
+import json
+import os
 from pathlib import Path
+import queue
+import struct
+import threading
+import zlib
 from compression import zstd
-from channel import LocalRing,HERE,key_for,BATCH,clock
-from correction import correct,encode_png
-from archive_source import RecordedSource
-from side_check import SideCheck
-from side_report import render,format_sheets
-def dump(path,value):
-    with path.open('x',encoding='utf8') as f:json.dump(value,f,indent=2,ensure_ascii=False)
-def sha(data):return hashlib.sha256(data).hexdigest()
-def crc(data):return '%08x'%zlib.crc32(data)
-def profiles():
-    return {p:sha((Path(os.environ['LOCALAPPDATA'])/'Fujitsu'/'iCube'/p).read_bytes())
-            for p in ('FJIC4000.xml','fjictwinGui.ini')}
-def run(mode,recording=None):
-    live=mode=='ScanTwenty'
-    if not live and mode!='Archive':raise ValueError('Supply a verified recording')
-    if live and os.environ.get('FI_LOCAL_TWENTY')!='once':raise RuntimeError('Use fast_twenty.ps1 -ScanTwenty')
-    if shutil.disk_usage(HERE).free<3*1024**3:raise RuntimeError('Not enough free space')
-    if (mode=='Archive')!=bool(recording):raise ValueError('Select an archive for Archive mode only')
-    archive=RecordedSource(recording) if recording else None
-    dest=HERE/(('scan_' if live else 'replay_')+datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
-    dest.mkdir()
-    (dest/'raw').mkdir()
-    (dest/'png').mkdir()
-    print(dest,flush=True)
-    batch={'mode':mode,'directory':dest.name,'issues':[],'faces':[],'app_enter':app_enter}
-    monitor=SideCheck(dest)
-    if archive:batch['recorded_source']=archive.name
-    if live:batch['profile_before']=profiles()
-    dump(dest/'start.json',dict(mode=mode,run=dest.name,profile_before=batch.get('profile_before'),app_enter=app_enter))
-    # Only this job's forty faces can be queued. The DIB ring is 6 x 64 MiB.
-    # Archive in memory first; a single disk writer is independent of TWAIN and correction.
-    jobs=queue.Queue(maxsize=BATCH)
-    writes=queue.Queue(maxsize=BATCH*2)
-    def error(step,n,ex):
-        batch['issues'].append(dict(stage=step,face=n,exception=repr(ex)))
-        print('REVIEW',step,n,repr(ex),flush=True)
-    # Only waits on stable storage overlap. A single writer owns creation and writes.
-    syncq=queue.Queue(maxsize=2*BATCH)
-    batch['storage']='single writer + 4 flush waiters, fsync every image'
-    def sync_worker():
-        while True:
-            task=syncq.get()
-            if task is None:return
-            r,tag,stream=task
-            try:
-                with stream:
-                    r[tag+'_flush_start']=clock()
-                    os.fsync(stream.fileno())
-                r[tag+'_saved']=clock()
-            except Exception as e:error('flush '+tag,r['id'],e)
-    def writer():
-        while True:
-            item=writes.get()
-            if item is None:return
-            r,tag,blob=item
-            stream=None
-            try:
-                path=dest/'raw'/(r['id']+'.bmp.zst') if tag=='raw' else dest/'png'/(r['id']+'.png')
-                r[tag+'_write_start']=clock()
-                stream=path.open('xb',buffering=0)
-                v=memoryview(blob)
-                while v:
-                    size=stream.write(v)
-                    if not size:raise IOError('short write')
-                    v=v[size:]
-                r[tag+'_written']=clock()
-                r[tag+'_bytes']=len(blob)
-                syncq.put((r,tag,stream))
-                stream=None
-            except Exception as e:error('save '+tag,r['id'],e)
-            finally:
-                if stream is not None:
-                    try:stream.close()
-                    except Exception as e:error('close '+tag,r['id'],e)
-                item=v=blob=None
-    sync_threads=[threading.Thread(target=sync_worker,name='sync-'+str(i)) for i in range(4)]
-    def processor():
-        while True:
-            item=jobs.get()
-            if item is None:return
-            r,compressed=item
-            try:
-                r['processing_at']=clock()
-                raw=zstd.decompress(compressed)
-                if len(raw)!=r['bmp_bytes'] or crc(raw)!=r['bmp_crc']:raise ValueError('raw data mismatch')
-                r['decoded_at']=clock()
-                result,info=correct(raw)
-                del raw
-                r.update(info)
-                r['corrected_at']=clock()
-                r['pixel_crc']=crc(result)
-                png=encode_png(result)
-                r['encoded_at']=clock()
-                writes.put((r,'png',png))
-                del result,png
-            except Exception as e:error('correct',r['id'],e)
-            finally:
-                item=None
-                del compressed
-    writer_thread=threading.Thread(target=writer,name='disk')
-    process_thread=threading.Thread(target=processor,name='one-correction-worker')
-    bridge=archive if archive else LocalRing()
-    for t in sync_threads:t.start()
-    writer_thread.start()
-    process_thread.start()
-    batch['source_launch']=clock()
-    try:
-        bridge.start(mode)
-        for i in range(BATCH):
-            obj=bridge.get(i)
-            if obj is None:raise RuntimeError('Source closed before all 40 images')
-            b,ticks=obj
-            r=dict(n=i+1,id=key_for(i),ticks=ticks,received_at=clock(),bmp_bytes=len(b))
-            batch['faces'].append(r)
-            try:
-                r['bmp_crc']=crc(b)
-                packed=zstd.compress(b,level=-1)
-                r['packed_at']=clock()
-                writes.put((r,'raw',packed))
-                jobs.put((r,packed))
-                del packed
-            except Exception as e:
-                error('archive',r['id'],e)
-                with (dest/'raw'/(r['id']+'.bmp')).open('xb') as f:f.write(b)
-            try:
-                # Work from the received bytes, independent of the correction queue and saved names.
-                monitor.observe(r,b)
-            except Exception as exc:
-                monitor.failures.append(dict(face=i+1,reason=repr(exc)))
-                print('【要確認】表裏判定を完了できませんでした。画像の保存は続行します。',i+1,flush=True)
-            finally:
-                del b,obj
-    except Exception as e:error('source',len(batch['faces'])+1,e)
-    finally:
-        jobs.put(None)
-        bridge.close()
-        batch['source_closed']=clock()
-        process_thread.join()
-        writes.put(None)
-        writer_thread.join()
-        for t in sync_threads:syncq.put(None)
-        for t in sync_threads:t.join()
-        for rec in batch['faces']:
-            for kind in ('raw','png'):
-                if kind+'_saved' not in rec:error('missing durable '+kind,rec['id'],'Not confirmed')
-        batch['workers_done']=clock()
-        with (dest/'source.log').open('x',encoding='utf8') as f:f.write('\n'.join(bridge.lines)+'\n')
-    batch['side_check']=monitor.summary()
-    if live:
-        batch['profile_after']=profiles()
-        if batch['profile_before']!=batch['profile_after']:error('settings',0,'Profile changed')
-    try:
-        timing=bridge.measure(live)
-        batch['source']=timing
-        start=timing['start']
-        for ev in monitor.events:
-            ev['elapsed_s']=round(ev['at']-start,6)
-        for v in batch['side_check']['pairs']:
-            v['received_s']=round(v['completed_at']-start,6)
-        batch['signal_total_s']=round(sum(f.get('signal_elapsed_s',0) for f in batch['faces']),6)
-        if not batch['source_launch']<=start<=batch['faces'][0]['received_at']:raise ValueError('clock mismatch')
-        if len(batch['faces'])!=BATCH:raise ValueError('short batch')
-        faces=batch['faces']
-        if len({f['bmp_crc'] for f in faces})!=BATCH:error('duplicate',0,'raw faces are not unique')
-        if len({f.get('pixel_crc') for f in faces})!=BATCH:error('duplicate',0,'check corrected faces')
-        if not batch['issues']:
-            for i in range(0,BATCH,2):
-                delta=max(abs(x-y) for x,y in zip(faces[i]['source_dims'],faces[i+1]['source_dims']))
-                if delta>20:error('pair dimensions',i+1,delta)
-            png=max(f['png_saved'] for f in faces)
-            raw=max(f['raw_saved'] for f in faces)
-            end=max(png,raw,batch['source_closed'])
-            batch.update(enable_to_png_s=png-start,enable_to_archive_s=raw-start,enable_to_closed_and_saved_s=end-start,
-                         app_to_all_s=end-app_enter,launch_to_all_s=end-batch['source_launch'],
-                         max_slot_wait_s=None if archive else max((r['ticks'][1]-r['ticks'][0])/timing['hz'] for r in faces),
-                         elapsed_per_side_s=[r['png_saved']-start for r in faces])
-    except Exception as e:error('completion',0,e)
-    batch['transfer_and_write_complete']=not batch['issues']
-    batch['angle_review_faces']=[r['n'] for r in batch['faces'] if r.get('angle_review')]
-    if batch['angle_review_faces']:
-        print('【補正の確認】紙端を使用しました。図や文字の傾きを確認してください。対象面',batch['angle_review_faces'],flush=True)
-    check=batch['side_check']
-    check['review_required']=bool(check['review_required'] or batch['issues'])
-    dump(dest/'run.json',batch)
-    render(dest,batch)
-    print('【表裏確認】逆転の疑い '+format_sheets(check['alerts'])+
-          ' ／ 転送順の確認 '+format_sheets(check['order_review'])+
-          ' ／ 保留・不一致 '+format_sheets(check['uncertain']),flush=True)
-    print('Side report',dest/'side-check.html',flush=True)
-    print(json.dumps({k:v for k,v in batch.items() if k.endswith('_s') or k=='issues'}),flush=True)
-    print('Output',dest,flush=True)
-    if batch['issues'] or monitor.failures:
-        print('\n'.join(bridge.lines[-12:]),flush=True)
-        raise SystemExit(2)
 
-if __name__=='__main__':
-    p=argparse.ArgumentParser()
-    p.add_argument('mode',choices=['Archive','ScanTwenty'])
-    p.add_argument('--recording',help='Local scan folder, for Archive mode only')
-    args=p.parse_args()
-    run(args.mode,args.recording)
+from archive_source import RecordedSource
+from channel import LocalRing, key_for, BATCH, SLOT, clock
+from correction import correct, encode_png
+from side_check import SideCheck
+from side_report import render
+import storage
+import verify_fast
+
+WAIT_SECONDS = 90
+PNG_LIMIT = 16 * 1024**2
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def crc(data):
+    return '%08x' % zlib.crc32(data)
+
+
+def _pixel_digest(bmp):
+    """Identify matching RGB content without BMP metadata, row order or padding."""
+    if len(bmp) < 54:
+        return None
+    magic, offset, header, width, height, planes, depth, codec = struct.unpack_from(
+        '<2s8xIIiiHHI', bmp)
+    row = width * 3
+    stride = (row + 3) & ~3
+    rows = abs(height)
+    if (magic != b'BM' or (planes, depth, codec) != (1, 24, 0)
+            or header < 40 or offset < 14 + header or width <= 0 or rows == 0
+            or offset + rows * stride > len(bmp)):
+        return None
+    digest = hashlib.sha256(struct.pack('<II', width, rows))
+    data = memoryview(bmp)[offset:offset + rows * stride]
+    if height > 0 and stride == row:
+        digest.update(data)
+    else:
+        for index in (range(rows) if height > 0 else reversed(range(rows))):
+            start = index * stride
+            digest.update(data[start:start + row])
+    return digest.hexdigest()
+
+
+def profiles():
+    return {p: sha((Path(os.environ['LOCALAPPDATA']) / 'Fujitsu' / 'iCube' / p).read_bytes())
+            for p in ('FJIC4000.xml', 'fjictwinGui.ini')}
+
+
+def progress(dest, batch):
+    """Only counts and the generated run ID belong in the progress stream."""
+    faces = tuple(batch['faces'])
+    raw = sum('raw_saved' in r for r in faces)
+    png = sum('png_saved' in r for r in faces)
+    print(json.dumps(dict(run=dest.name, mode=batch['mode'], state='saving',
+                          received=len(faces), raw=raw, png=png,
+                          pending_raw=len(faces)-raw, pending_png=len(faces)-png,
+                          pending_bytes=sum(r['bmp_bytes'] for r in faces
+                                            if 'raw_saved' not in r or 'png_saved' not in r))),
+          flush=True)
+
+
+def _timing(bridge, live):
+    # Never forward arbitrary device output, exception text or local file paths.
+    info = bridge.measure(live)
+    rows = info['transfers']
+    if (info['closed'] is not True or type(info['pending']) is not int or info['pending'] != 0
+            or len(rows) != BATCH or any(len(row) != 4 or row[0] != i + 1
+                or any(type(v) is not int or v < 0 for v in row) for i, row in enumerate(rows))):
+        raise ValueError('transfer not confirmed')
+    return dict(start=float(info['start']), hz=int(info['hz']), transfers=rows,
+                closed=True, pending=0, physical_scan=live,
+                last_transfer_sec=rows[-1][3] / 1000,
+                disabled_sec=float(info['disabled_sec']) if live else None)
+
+
+def _correct(r, packed):
+    r['processing_at'] = clock()
+    raw = zstd.decompress(packed)
+    if len(raw) != r['bmp_bytes'] or sha(raw) != r['bmp_sha256']:
+        raise ValueError('raw data mismatch')
+    r['decoded_at'] = clock()
+    r['source_pixels_sha256'] = _pixel_digest(raw)
+    result, info = correct(raw)
+    r.update(info)
+    r['corrected_at'] = clock()
+    r['pixel_crc'] = crc(result)
+    png = encode_png(result)
+    r['encoded_at'] = clock()
+    if not 0 < len(png) <= PNG_LIMIT:
+        raise ValueError('PNG exceeds budget')
+    return png
+
+
+def _bounded(operation, *args, limit=None):
+    """Do not let a missing completion signal block the operator indefinitely."""
+    result = queue.Queue(1)
+
+    def call():
+        try:
+            result.put((True, operation(*args)))
+        except Exception as exc:
+            result.put((False, exc))
+
+    threading.Thread(target=call, daemon=True).start()
+    try:
+        ok, value = result.get(timeout=WAIT_SECONDS if limit is None else min(WAIT_SECONDS, limit))
+    except queue.Empty:
+        raise TimeoutError('completion unconfirmed') from None
+    if not ok:
+        raise value
+    return value
+
+
+def _check_parent(mode, name):
+    parent = verify_fast.original(name)
+    start = verify_fast.load(parent, 'start.json')
+    prefix = 'scan_' if mode == 'ScanTwenty' else 'sim_'
+    if start['run'] != name or start['mode'] != mode or not name.startswith(prefix):
+        raise ValueError('Wrong parent acquisition')
+
+
+def run(mode, recording=None, *, source=None, resume_from=None):
+    entered = clock()
+    live = mode == 'ScanTwenty'
+    synthetic = mode == 'Synthetic'
+    if not (live or synthetic or mode == 'Archive') or synthetic != (source is not None):
+        raise ValueError('Unexpected acquisition mode')
+    if live and os.environ.get('FI_LOCAL_TWENTY') != 'once':
+        raise RuntimeError('Use fast_twenty.ps1 -ScanTwenty')
+    if (mode == 'Archive') != bool(recording):
+        raise ValueError('Select a recording for Archive mode only')
+    parent = {}
+    if resume_from is not None:
+        if (mode == 'Archive' or not resume_from or
+                (live and os.environ.get('FI_CONFIRMED_REACQUISITION') != resume_from)):
+            raise ValueError('Full reacquisition must be explicitly confirmed')
+        _bounded(_check_parent, mode, resume_from)
+        parent = dict(resume_from=resume_from, resume_strategy='full_reacquisition')
+    archive = _bounded(RecordedSource, recording) if recording else None
+    profile = _bounded(profiles) if live else ({'synthetic': 'fixture'} if synthetic else archive.profile_before)
+    dest = _bounded(storage.create_run, mode)
+    batch = dict(mode=mode, directory=dest.name, issues=[], faces=[], app_enter=entered,
+                 profile_before=profile, source_closed_ok=False, raw_complete=False,
+                 transfer_and_write_complete=False, handoff_ready=False, **parent)
+    if archive:
+        batch['recorded_source'] = archive.name
+    _bounded(storage.atomic_json, dest / 'start.json', dict(mode=mode, run=dest.name,
+                                                          profile_before=profile, app_enter=entered, **parent))
+    bridge = LocalRing() if live else (source if synthetic else archive)
+    monitor = SideCheck(dest)
+    faces = batch['faces']
+    # One reference to the same compressed buffer per consumer. At most BATCH
+    # events, each <= SLOT bytes; at most BATCH PNGs, each <= PNG_LIMIT bytes.
+    raw_jobs = queue.Queue(BATCH)
+    jobs = queue.Queue(BATCH)
+    png_jobs = queue.Queue(BATCH)
+    received_done = threading.Event()
+    corrected_done = threading.Event()
+    stop = threading.Event()
+    output_lock = threading.Lock()
+
+    def error(step, face, exc=None):
+        issue = dict(stage=step, face=face)
+        if isinstance(exc, storage.SpaceError):
+            issue['capacity'] = str(exc)
+        batch['issues'].append(issue)
+
+    def notify():
+        with output_lock:
+            progress(dest, batch)
+
+    def consume(kind, tasks, done):
+        try:
+            while not stop.is_set():
+                try:
+                    r, data = tasks.get(timeout=0.05)
+                except queue.Empty:
+                    if done.is_set() and tasks.empty():
+                        return
+                    continue
+                try:
+                    if kind == 'correct':
+                        png_jobs.put_nowait((r, _correct(r, data)))
+                    else:
+                        storage.save(dest, r, kind, data)
+                        notify()
+                except Exception as exc:
+                    error('correct' if kind == 'correct' else 'save ' + kind, r['id'], exc)
+                finally:
+                    del data
+        finally:
+            if kind == 'correct':
+                corrected_done.set()
+
+    workers = [threading.Thread(target=consume, name=k, args=(k, q, done), daemon=True)
+               for k, q, done in [('raw', raw_jobs, received_done), ('correct', jobs, received_done),
+                                  ('png', png_jobs, corrected_done)]]
+    for worker in workers:
+        worker.start()
+    batch['source_launch'] = clock()
+    call = _bounded if not live else lambda operation, *args: operation(*args)
+    receipt_uncertain = False
+    try:
+        call(bridge.start, mode)
+        for i in range(BATCH):
+            obj = call(bridge.get, i)
+            if obj is None:
+                error('short batch', i + 1)
+                break
+            b, ticks = obj[:2]
+            # The physical sequence was checked against the shared-memory header.
+            event_id = obj[2] if synthetic else i + 1
+            if type(event_id) is not int or event_id != i + 1:
+                error('duplicate event' if type(event_id) is int and 1 <= event_id <= i
+                      else 'unexpected event', i + 1)
+                break
+            if not 0 < len(b) <= SLOT:
+                error('input size', i + 1)
+                break
+            r = dict(n=i+1, id=key_for(i), event_id=event_id, ticks=tuple(map(int, ticks)),
+                     received_at=clock(), bmp_bytes=len(b), bmp_sha256=sha(b), bmp_crc=crc(b))
+            faces.append(r)
+            try:
+                # Stop before the bridge's 30-second empty-slot deadline.
+                _bounded(storage.received, dest, r, limit=25)
+            except TimeoutError:
+                receipt_uncertain = True
+                break
+            packed = zstd.compress(b, level=-1)
+            if len(packed) > SLOT:
+                error('archive size', i + 1)
+                break
+            r['packed_at'] = clock()
+            raw_jobs.put_nowait((r, packed))
+            jobs.put_nowait((r, packed))
+            notify()
+            try:
+                monitor.observe(r, b)
+            except Exception:
+                monitor.failures.append(dict(face=i+1))
+            del b, obj, packed
+        else:
+            # Never request another physical transfer to check a boundary.
+            if synthetic and call(bridge.get, BATCH) is not None:
+                error('extra event', BATCH + 1)
+    except Exception as exc:
+        error('source', min(BATCH + 1, len(faces) + 1), exc)
+    finally:
+        received_done.set()
+        try:
+            call(bridge.close)
+            batch['source_closed'] = clock()
+            timing = call(_timing, bridge, live)
+            if not faces or not batch['source_launch'] <= timing['start'] <= faces[0]['received_at']:
+                raise ValueError('clock mismatch')
+            batch['source'] = timing
+            batch['source_closed_ok'] = True
+        except Exception:
+            error('termination unknown', 0)
+        deadline = clock() + WAIT_SECONDS
+        for worker in workers:
+            worker.join(timeout=max(0, deadline-clock()))
+        if any(worker.is_alive() for worker in workers):
+            stop.set()
+    if receipt_uncertain or stop.is_set():
+        # Do not publish a manifest while a storage operation may be in flight.
+        print('保存待ち期限超過。確定記録を確認し、再給紙しないでください。', dest.name, flush=True)
+        return dest
+    batch['workers_done'] = clock()
+
+    try:
+        batch['profile_after'] = _bounded(profiles) if live else profile
+        if batch['profile_after'] != profile:
+            error('settings', 0)
+    except Exception:
+        error('settings', 0)
+
+    for r in faces:
+        for kind in ('raw', 'png'):
+            if kind + '_saved' not in r:
+                error('missing durable ' + kind, r['id'])
+    groups = {}
+    for r in faces:
+        groups.setdefault(r.get('source_pixels_sha256') or r['bmp_sha256'], []).append(r['n'])
+    batch['duplicate_content'] = [group for group in groups.values() if len(group) > 1]
+    batch['angle_review_faces'] = [r['n'] for r in faces if r.get('angle_review')]
+    check = monitor.summary()
+    # An advisory failure may only identify a batch. Never echo exception text.
+    failures = []
+    for failure in check['failures']:
+        n = failure.get('face') if isinstance(failure, dict) else None
+        failures.append(dict(face=n if type(n) is int and 1 <= n <= BATCH else None,
+                             reason='analysis unavailable'))
+    check['failures'] = failures
+    check['review_required'] = bool(check['review_required'] or batch['duplicate_content']
+                                    or batch['angle_review_faces'])
+    batch['side_check'] = check
+    batch['review_required'] = check['review_required']
+    if batch['source_closed_ok']:
+        start = batch['source']['start']
+        for ev in monitor.events:
+            ev['elapsed_s'] = round(ev['at'] - start, 6)
+        for v in check['pairs']:
+            v['received_s'] = round(v['completed_at'] - start, 6)
+        batch['signal_total_s'] = round(sum(f.get('signal_elapsed_s', 0) for f in faces), 6)
+        if len(faces) == BATCH and not batch['issues']:
+            for a, b in zip(faces[::2], faces[1::2]):
+                if 'source_dims' in a and 'source_dims' in b:
+                    if any(abs(x-y) > 20 for x, y in zip(a['source_dims'], b['source_dims'])):
+                        error('pair dimensions', a['n'])
+            png = max(f['png_saved'] for f in faces)
+            raw = max(f['raw_saved'] for f in faces)
+            end = max(png, raw, batch['source_closed'])
+            batch.update(enable_to_png_s=png-start, enable_to_archive_s=raw-start,
+                         enable_to_closed_and_saved_s=end-start, app_to_all_s=end-entered,
+                         launch_to_all_s=end-batch['source_launch'],
+                         max_slot_wait_s=max((r['ticks'][1]-r['ticks'][0])/timing['hz']
+                                             for r in faces) if live else None,
+                         elapsed_per_side_s=[r['png_saved']-start for r in faces])
+
+    if not batch['issues']:
+        try:
+            _bounded(verify_fast.validate, dest, batch, False)
+            batch['transfer_and_write_complete'] = True
+            batch['raw_complete'] = True
+        except Exception:
+            error('verification', 0)
+    if not batch['raw_complete']:
+        try:
+            _bounded(verify_fast.validate, dest, batch, True)
+            batch['raw_complete'] = True
+        except Exception:
+            error('raw verification', 0)
+    batch['verified_at'] = clock()
+    # The report is a derivative. Failure must not invalidate verified originals
+    # or hide the recovery evidence, and is reported separately to the caller.
+    try:
+        _bounded(render, dest, batch)
+        batch['report_saved'] = True
+    except Exception:
+        batch['report_saved'] = False
+        batch['review_required'] = check['review_required'] = True
+        print('閲覧用の結果を保存できませんでした。保存記録を確認してください。')
+    _bounded(storage.atomic_json, dest / 'run.json', batch)
+    print(json.dumps(dict(run=dest.name, mode=mode, raw_complete=batch['raw_complete'],
+                          saved=batch['transfer_and_write_complete'], report=batch['report_saved'],
+                          review=batch['review_required'],
+                          issues=batch['issues']), ensure_ascii=False), flush=True)
+    if not batch['transfer_and_write_complete']:
+        print('排紙と保存記録を確認してください。再給紙せず、未確定の面を照合してください。')
+    return dest
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Invalid options can contain filenames or other private values.
+        super().error('Invalid operation or recording ID. See --help.')
+
+
+def main():
+    p = _Parser()
+    p.add_argument('mode', choices=['Archive', 'ScanTwenty'])
+    p.add_argument('--recording', help='Run ID for Archive mode')
+    p.add_argument('--resume-from', help='Link a new, explicitly confirmed full batch to a previous run')
+    args = p.parse_args()
+    try:
+        dest = run(args.mode, args.recording, resume_from=args.resume_from)
+        batch = _bounded(verify_fast.load, dest, 'run.json')
+        return 0 if batch['transfer_and_write_complete'] and batch['report_saved'] else 2
+    except storage.SpaceError as exc:
+        print(str(exc))
+    except Exception:
+        print('処理を確定できません。保存先・原稿・機器終了を確認し、再給紙しないでください。')
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

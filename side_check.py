@@ -1,6 +1,5 @@
 """Online duplex checks. Pair evidence only; never mutate, suppress or reorder an image."""
 from collections import Counter
-import json
 from time import perf_counter
 from side_signal import extract
 
@@ -66,7 +65,6 @@ def message(e):
 
 class SideCheck:
     def __init__(self,folder,emit=None):
-        self.folder=folder
         self.pairs=[]
         self.events=[]
         self.failures=[]
@@ -79,10 +77,10 @@ class SideCheck:
         t=perf_counter()
         try:
             r['signal']=extract(raw)
-        except Exception as exc:
+        except Exception:
             # A failed check must never drop the received side or hide the problem.
             r['signal']=dict(valid=False,reason='extraction_failed',top_shift=None,bottom_shift=None,top_y=None,folio='unknown')
-            self.failures.append({'face':r['n'],'reason':repr(exc)})
+            self.failures.append({'face':r['n'],'reason':'extraction_failed'})
         r['signal_elapsed_s']=round(perf_counter()-t,6)
         self.add(r)
 
@@ -105,14 +103,9 @@ class SideCheck:
             event=dict(sheet=sheet,faces=[2*sheet-1,2*sheet],status=status,
                        after_face=r['n'],at=perf_counter(),used=p['used'],
                        reference=refs,previous=prev,notice=message(p))
+            # Publish the events together with the validated batch in run.json.
             self.events.append(event)
             self.emit(event['notice'])
-            try:
-                with (self.folder/'side_events.jsonl').open('a',encoding='utf8') as f:
-                    f.write(json.dumps(event,ensure_ascii=False)+'\n')
-            except OSError as exc:
-                self.failures.append({'face':r['n'],'reason':repr(exc)})
-                self.emit('【要確認】警告ログに書き込めません。実行結果を確認してください。')
         self.checked_at=perf_counter()
 
     def summary(self):

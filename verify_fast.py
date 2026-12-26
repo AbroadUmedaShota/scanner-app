@@ -1,9 +1,13 @@
-"""Check a completed local batch, optionally against its recorded source."""
+"""Read-only validation and recovery decisions for one local acquisition."""
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
+from pathlib import Path
+from compression import zstd
+
+import storage
+from channel import BATCH, key_for
 
 
 def check(valid, message):
@@ -11,72 +15,202 @@ def check(valid, message):
         raise ValueError(message)
 
 
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").digest()
+def load(folder, filename):
+    check(folder.parent == storage.root() and not folder.is_symlink() and not folder.is_junction(),
+          "Outside local storage")
+    path = folder / filename
+    check(not path.is_symlink() and path.is_file(), "Missing record")
+    return json.loads(path.read_text(encoding="utf8"))
 
 
-def manifest(folder):
-    return json.loads((folder / "run.json").read_text(encoding="utf8"))
+def original(name):
+    check(re.fullmatch(r"(scan|sim)_\d{8}_\d{6}_\d{6}", name), "Invalid acquisition ID")
+    folder = storage.root() / name
+    check(not folder.is_symlink() and not folder.is_junction() and folder.is_dir(),
+          "Invalid acquisition folder")
+    return folder
+
+
+def decode(path, face):
+    """Limit expansion to the recorded transfer size, including on replay."""
+    size = face["bmp_bytes"]
+    check(0 < size <= 64 * 1024**2, "Invalid transfer size")
+    check(not path.is_symlink() and path.stat().st_size == face["raw_bytes"] <= 70_000_000,
+          "Invalid archive size")
+    packed = path.read_bytes()
+    check(hashlib.sha256(packed).hexdigest() == face["raw_sha256"], "Archive changed")
+    decoder = zstd.ZstdDecompressor()
+    data = decoder.decompress(packed, max_length=size + 1)
+    check(decoder.eof and not decoder.unused_data and len(data) == size and
+          hashlib.sha256(data).hexdigest() == face["bmp_sha256"], "Invalid archived BMP")
+    return data
+
+
+def validate(folder, run, raw_only=False):
+    """Before publication, compare actual files and independent receipts to the batch."""
+    mode = run["mode"]
+    check(type(run["side_check"]["review_required"]) is bool, "Invalid review status")
+    start = load(folder, "start.json")
+    check(mode in ("ScanTwenty", "Synthetic", "Archive") and
+          start["mode"] == mode and start["run"] == run["directory"] == folder.name,
+          "Wrong batch")
+    check(all(start.get(k) == run.get(k) for k in ("resume_from", "resume_strategy")),
+          "Parent record mismatch")
+    check(isinstance(run["profile_before"], dict) and run["profile_before"] and
+          start["profile_before"] == run["profile_before"] == run["profile_after"],
+          "Unconfirmed settings")
+    source = run["source"]
+    check(run["source_closed_ok"] is True and source["closed"] is True and
+          type(source["pending"]) is int and source["pending"] == 0, "Unconfirmed end of transfer")
+    expected = list(range(1, BATCH + 1))
+    check(len(source["transfers"]) == BATCH and all(
+        len(row) == 4 and row[0] == i and all(type(v) is int and v >= 0 for v in row)
+        for i, row in enumerate(source["transfers"], 1)), "Transfer order mismatch")
+    check(source["physical_scan"] is (mode == "ScanTwenty"), "Source mismatch")
+    check(len(run["faces"]) == BATCH, "Incomplete acquisition")
+    state = storage.inspect_run(folder)
+    check(state["raw"] == expected and not state["unexpected_raw"] and
+          not state["unexpected_ledger"], "Incomplete originals or invalid receipts")
+    if not raw_only:
+        check(not run["issues"] and state["png"] == expected and not state["unexpected"],
+              "Incomplete output")
+    for n, (face, receipt) in enumerate(zip(run["faces"], state["faces"], strict=True), 1):
+        key = key_for(n - 1)
+        check(type(face["event_id"]) is int and face["event_id"] == n and
+              face["n"] == n and face["id"] == key, "Invalid face order")
+        fields = ["n", "id", "bmp_bytes", "bmp_sha256"]
+        for kind in ("raw",) if raw_only else ("raw", "png"):
+            fields.extend(kind + suffix for suffix in ("_bytes", "_sha256", "_saved"))
+            check(face[kind + "_write_start"] <= face[kind + "_written"]
+                  <= face[kind + "_flush_start"] <= face[kind + "_saved"] <= run["workers_done"],
+                  "Unconfirmed save")
+        check(all(face[k] == receipt[k] for k in fields), "Receipt mismatch")
+        if mode == "ScanTwenty":
+            check(face["bmp_bytes"] == 60023862, "Unexpected scanner frame")
+        decode(folder / "raw" / (key + ".bmp.zst"), face)
+    if mode == "Archive" and not raw_only:
+        prior = recovery_record(original(run["recorded_source"]))
+        check(prior["profile_before"] == run["profile_before"], "Different acquisition settings")
+        for old, new in zip(prior["faces"], run["faces"], strict=True):
+            check(old["bmp_sha256"] == new["bmp_sha256"], "Different original")
+            if "png_sha256" in old:
+                check(old["png_sha256"] == new["png_sha256"], "Different correction")
+
+
+def recovery_record(folder):
+    try:
+        run = load(folder, "run.json")
+        check(run["mode"] in ("ScanTwenty", "Synthetic") and run["raw_complete"] is True,
+              "Not a verified acquisition")
+        check(run["transfer_and_write_complete"] is (not run["issues"]),
+              "Inconsistent completion record")
+        check(all(i["stage"] in ("correct", "missing durable png") for i in run["issues"]),
+              "Unresolved acquisition or storage failure")
+        validate(folder, run, raw_only=True)
+        state = storage.inspect_run(folder)
+        check(not state["unexpected_png"], "Unexpected correction files")
+        for face in run["faces"]:
+            path = folder / "png" / (face["id"] + ".png")
+            receipt = state["png_receipts"].get(face["n"])
+            if "png_sha256" in face:
+                check(receipt and all(receipt[k] == face["png_" + k]
+                                      for k in ("sha256", "bytes", "saved")),
+                      "Correction receipt mismatch")
+            else:
+                check(not receipt and face["n"] not in state["invalid_png"] and
+                      any(e["stage"] == "correct" and e["face"] == face["id"] for e in run["issues"]),
+                      "Missing correction evidence")
+            if path.exists() or path.is_symlink():
+                check(face["n"] in state["png"] and
+                      face["png_sha256"] == state["faces"][face["n"] - 1]["png_sha256"],
+                      "Damaged correction")
+        return run
+    except Exception as exc:
+        raise ValueError("Recovery on hold. Check originals, settings and closure.") from exc
 
 
 def verify(folder, reference=None):
-    folder = folder.resolve(strict=True)
-    run = manifest(folder)
-    faces = run["faces"]
-    check(not run["issues"] and run["transfer_and_write_complete"] and len(faces) == 40,
-          "Incomplete batch")
-    check(run["mode"] in ("Archive", "ScanTwenty"), "Unknown mode")
-    if run["mode"] == "Archive":
-        name = run["recorded_source"]
-        check(re.fullmatch(r"scan_\d{8}_\d{6}_\d{6}", name), "Invalid recording name")
-        if reference is None:
-            reference = folder.parent / name
-        check(reference.name == name, "Unexpected recording")
-    else:
-        check(run["profile_before"] == run["profile_after"], "Changed scanner profile")
-    if reference is not None:
-        original = manifest(reference)
-        check(original["mode"] == "ScanTwenty" and len(original["faces"]) == 40,
-              "Invalid reference")
-        if run["mode"] == "ScanTwenty":
-            check(run["profile_after"] == original["profile_after"], "Different scanner profile")
+    try:
+        run = load(folder, "run.json")
+        check(run["transfer_and_write_complete"] is True and run["raw_complete"] is True,
+              "Unconfirmed completion")
+        validate(folder, run)
+        report = folder / "side-check.html"
+        check(run["report_saved"] is True and not report.is_symlink()
+              and report.is_file() and report.stat().st_size > 0, "Report unavailable")
+        if reference is not None:
+            prior = recovery_record(reference)
+            check(prior["profile_before"] == run["profile_before"], "Different profiles")
+            if run["mode"] == "Archive":
+                check(reference.resolve() == original(run["recorded_source"]).resolve(),
+                      "Wrong reference")
+    except Exception as exc:
+        raise ValueError("Batch not verified") from exc
 
-    for kind, ext in (("raw", ".bmp.zst"), ("png", ".png")):
-        directory = folder / kind
-        check(len(list(directory.iterdir())) == 40, f"Unexpected {kind} file count")
-        for i, face in enumerate(faces):
-            key = f"{i // 2 + 1:02}_" + ("back" if i % 2 else "front")
-            check(face["id"] == key and face["n"] == i + 1, "Invalid face order")
-            check(face[kind + "_write_start"] <= face[kind + "_written"]
-                  <= face[kind + "_flush_start"] <= face[kind + "_saved"] <= run["workers_done"],
-                  f"Invalid save timing for {kind} {key}")
-            path = directory / (key + ext)
-            check(path.is_file() and path.stat().st_size == face[kind + "_bytes"],
-                  f"File missing or wrong size for {kind} {key}")
-            if reference is not None:
-                prior = original["faces"][i]
-                check(key == prior["id"], "Reference order mismatch")
-                if run["mode"] == "Archive":
-                    check(digest(path) == digest(reference / kind / path.name),
-                          f"Content mismatch for {kind} {key}")
-                    for field in ("bmp_crc", "pixel_crc", "matrix", "angle", "scale", "outside"):
-                        check(face[field] == prior[field], f"Mismatch for {key} {field}")
-        print(kind, len(faces), "confirmed", run["mode"])
 
-    start = run["source"]["start"]
-    print("timing", [(k, round(run[k], 3)) for k in (
-        "enable_to_archive_s", "enable_to_png_s", "enable_to_closed_and_saved_s", "app_to_all_s")])
-    print("last encoded, written", max(x["encoded_at"] for x in faces) - start,
-          max(x["png_written"] for x in faces) - start)
-    print("review", run["angle_review_faces"], run["side_check"]["review_required"])
-    if run["mode"] == "ScanTwenty":
-        print("transfer", run["source"]["last_transfer_sec"], run["max_slot_wait_s"])
+def status(folder):
+    state = storage.inspect_run(folder)
+    result = {key: state[key] for key in ("raw", "png", "received", "pending", "missing", "unexpected")}
+    result["last_raw"] = max(state["raw"], default=None)
+    result["raw_unconfirmed"] = sorted(set(range(1, BATCH + 1)) - set(state["raw"]))
+    result["png_unconfirmed"] = sorted(set(range(1, BATCH + 1)) - set(state["png"]))
+    result["check_sheets"] = sorted({(n + 1) // 2 for n in result["raw_unconfirmed"]})
+    result.update(replay_allowed=False, complete=False, review_required=True)
+    try:
+        verify(folder)
+        result["complete"] = True
+        result["review_required"] = load(folder, "run.json")["side_check"]["review_required"] is not False
+    except ValueError:
+        pass
+    try:
+        if original(folder.name) == folder.absolute():
+            recovery_record(folder)
+            result["replay_allowed"] = True
+    except ValueError:
+        pass
+    result["action"] = ("別出力へ再補正可能" if result["replay_allowed"] else
+                        "保存済み" if result["complete"] else
+                        "保留。排紙・未確定面と機器終了を確認し、自動再給紙しないでください")
+    return result
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("Invalid arguments. See --help.")
+
+
+def list_runs():
+    for p in sorted(storage.root().iterdir()):
+        if re.fullmatch(r"(scan|sim|replay)_[0-9]{8}_[0-9]{6}_[0-9]{6}", p.name):
+            try:
+                info = status(p)
+            except Exception:
+                info = dict(complete=False, replay_allowed=False, review_required=True,
+                            action="保留。記録と保存先を確認してください")
+            yield dict(run=p.name, **info)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path)
-    parser.add_argument("--reference", type=Path, help="Original scan directory")
+    parser = Parser(description=__doc__)
+    parser.add_argument("folder", type=Path, nargs="?")
+    parser.add_argument("--reference", type=Path)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--status", action="store_true")
+    group.add_argument("--list", action="store_true")
     args = parser.parse_args()
-    verify(args.folder, args.reference)
+    try:
+        if args.folder and not args.folder.is_absolute():
+            args.folder = storage.root() / args.folder
+        if args.list:
+            for info in list_runs():
+                print(json.dumps(info))
+        elif not args.folder:
+            parser.error("Specify a run directory")
+        elif args.status:
+            print(json.dumps(status(args.folder)))
+        else:
+            verify(args.folder, args.reference)
+            print('{"complete":true}')
+    except Exception:
+        print('{"complete":false,"review_required":true}')
+        raise SystemExit(2)
