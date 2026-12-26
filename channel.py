@@ -2,6 +2,8 @@
 import ctypes as c, mmap, uuid, struct, time, threading, subprocess, os, re
 from pathlib import Path
 k=c.WinDLL('kernel32',use_last_error=True)
+k.CreateMutexW.argtypes=(c.c_void_p,c.c_int,c.c_wchar_p)
+k.CreateMutexW.restype=c.c_void_p
 k.CreateSemaphoreW.argtypes=(c.c_void_p,c.c_long,c.c_long,c.c_wchar_p)
 k.CreateSemaphoreW.restype=c.c_void_p
 k.WaitForSingleObject.argtypes=(c.c_void_p,c.c_uint32)
@@ -12,6 +14,26 @@ SLOT=64*1024**2
 N=6
 BATCH=40
 HERE=Path(__file__).resolve().parent
+BRIDGE_GUARD_NAME=r'Global\scanner_app_fi6400_twain_bridge'
+
+def _start_bridge(args):
+    # The name lasts until the last handle closes, even if the parent exits
+    # or times out. No thread owns the mutex and no process waits for it.
+    c.set_last_error(0)
+    guard=k.CreateMutexW(None,False,BRIDGE_GUARD_NAME)
+    try:
+        error=c.get_last_error()
+        if not guard:raise c.WinError(error)
+        if error==183:raise RuntimeError('another scanner bridge is active')  # ERROR_ALREADY_EXISTS
+        if error:raise c.WinError(error)
+        os.set_handle_inheritable(guard,True)
+        startup=subprocess.STARTUPINFO(lpAttributeList={'handle_list':[guard]})
+        return subprocess.Popen(args,cwd=HERE,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW,
+              startupinfo=startup,close_fds=True)
+    finally:
+        if guard:k.CloseHandle(guard)
+
 def key_for(i):return f'{i//2+1:02}_'+('front' if i%2==0 else 'back')
 def clock():return time.perf_counter()
 def log(source,lines):
@@ -37,8 +59,7 @@ class LocalRing:
         if mode!='ScanTwenty' or self.proc is not None:raise RuntimeError('single invocation required')
         psh=Path(os.environ['WINDIR'])/'SysWOW64/WindowsPowerShell/v1.0/powershell.exe'
         args=[str(psh),'-NoProfile','-NonInteractive','-Sta','-File',str(HERE/'bridge.ps1'),'-Key',self.key,'-Mode',mode]
-        self.proc=subprocess.Popen(args,cwd=HERE,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-              stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
+        self.proc=_start_bridge(args)
         self.reader=threading.Thread(target=log,args=(self.proc.stdout,self.lines),daemon=True)
         self.reader.start()
     def get(self,i):
