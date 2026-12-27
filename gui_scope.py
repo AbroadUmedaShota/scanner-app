@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from gui_demo import DemoSource, SCENARIOS
+from scan_plan import plan_from
 import storage
 
 RUN = re.compile(r'(scan|sim|replay)_[0-9]{8}_[0-9]{6}_[0-9]{6}')
@@ -106,6 +107,8 @@ def _origin(folder, demo):
         if 'source' in run:
             _require(run['source']['physical_scan'] is (prefix == 'scan'))
     job = _record(folder / 'job.json')
+    plans = {plan_from(item) for item in (job, start, run) if item is not None}
+    _require(len(plans) == 1)
     if job is not None:
         _require(job['run'] == folder.name and job['mode'] == operation and job['synthetic'] is demo)
     if start is None:

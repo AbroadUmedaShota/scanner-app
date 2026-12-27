@@ -1,14 +1,17 @@
 """Replay only after verifying the entire acquisition, without opening a device."""
 from datetime import datetime, timezone
-from channel import BATCH, clock
+from channel import clock
+from scan_plan import checked_total, plan_from
 from verify_fast import original, recovery_record, decode
 
 
 class RecordedSource:
-    def __init__(self, name):
+    def __init__(self, name, *, on_progress=None):
         self.folder = original(name)
-        run = recovery_record(self.folder)
+        run = recovery_record(self.folder, on_progress=on_progress)
         self.name = name
+        self.sheets = plan_from(run)
+        self.total_faces = checked_total(run)
         self.profile_before = run["profile_before"]
         self.rows = run["faces"]
         self.lines = []
@@ -37,8 +40,10 @@ class RecordedSource:
         self.lines.append("REPLAY_END " + str(len(self.transfers)))
 
     def measure(self, live):
-        if live or len(self.transfers) != BATCH or self.lines[-1] != f"REPLAY_END {BATCH}":
+        if (live or len(self.transfers) != self.total_faces
+                or self.lines[-1] != f"REPLAY_END {self.total_faces}"):
             raise ValueError("Incomplete archive replay")
         return dict(start=self.started, hz=10**9, utc=self.utc, transfers=self.transfers,
                     disabled_sec=None, last_transfer_sec=self.transfers[-1][3]/1000,
-                    physical_scan=False, archive=self.name, closed=True, pending=0)
+                    physical_scan=False, archive=self.name, closed=True, pending=0,
+                    **({"feeder_empty": True} if self.sheets is None else {}))

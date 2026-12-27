@@ -7,7 +7,8 @@ import re
 import unicodedata
 from uuid import uuid4
 
-from channel import BATCH, key_for
+from channel import key_for
+from scan_plan import DEFAULT_SHEETS, MAX_FACES, plan_from
 from gui_scope import guard_run
 import storage
 import verify_fast
@@ -56,8 +57,8 @@ def _digest(value):
     return hashlib.sha256(storage._json(value)).hexdigest()
 
 
-def _face_number(n):
-    if type(n) is not int or not 1 <= n <= BATCH:
+def _face_number(n, limit=MAX_FACES):
+    if type(n) is not int or not 1 <= n <= limit:
         raise ValueError("Invalid face")
     return n
 
@@ -102,8 +103,9 @@ def _history_files(directory):
 
 def remember_face(run_id, face, expected_revision=None):
     """Only the navigation cursor is replaceable. Decisions are append-only."""
-    _face_number(face)
-    directory = _journal(run_folder(run_id), create=True)
+    folder = run_folder(run_id)
+    _face_number(face, storage.run_shape(folder)[1])
+    directory = _journal(folder, create=True)
     cursor = directory / "cursor.json"
     temp = directory / (uuid4().hex + ".cursor")
     # A later decision supersedes the cursor without a second write at save time.
@@ -122,7 +124,7 @@ def remember_face(run_id, face, expected_revision=None):
     return revision == len(_history_files(directory))
 
 
-def _read_history(folder, manifest):
+def _read_history(folder, manifest, total):
     directory = _journal(folder)
     decisions, last, revision = {}, 1, 0
     if not directory:
@@ -137,13 +139,13 @@ def _read_history(folder, manifest):
                 or _digest(entry) != checksum or datetime.fromisoformat(entry["at"]).tzinfo is None):
             raise ValueError("Invalid review history")
         _check_decision(entry["n"], entry["state"], entry["operator"], entry["reason"])
-        last = entry["n"]
+        last = _face_number(entry["n"], total)
         decisions[last] = {k: entry[k] for k in ("state", "operator", "reason", "at")}
     cursor = _optional(directory / "cursor.json")
     has_cursor = (cursor.get("run") == folder.name and type(cursor.get("revision")) is int
                   and cursor["revision"] == revision)
     if has_cursor:
-        last = _face_number(cursor["n"])
+        last = _face_number(cursor["n"], total)
     if files != _history_files(directory):
         raise _PendingDecision("Review history changed during inspection")
     return decisions, last, revision, has_cursor
@@ -155,7 +157,7 @@ def read_image(run_id, n, kind, expected=None):
     from PySide6.QtGui import QImageReader
 
     folder = run_folder(run_id)
-    key = key_for(_face_number(n) - 1)
+    key = key_for(_face_number(n, storage.run_shape(folder)[1]) - 1)
     if kind not in ("raw", "png"):
         raise ValueError("Invalid image type")
     for part in ("ledger", kind):
@@ -200,7 +202,7 @@ def _warnings(run, status):
     entries = {r["n"]: r for r in run.get("faces", [])}
     issues = {(e.get("stage"), e.get("face")) for e in run.get("issues", [])}
     result = []
-    for n in range(1, BATCH + 1):
+    for n in range(1, status.get("total_faces", 2 * DEFAULT_SHEETS) + 1):
         face, pair = entries.get(n, {}), pairs.get((n + 1) // 2)
         raw, png = n in status["raw"], n in status["png"]
         flags = {}
@@ -250,13 +252,14 @@ def _summarize(status):
         status["pending_count" if state == "pending" else state] = sum(f["state"] == state for f in faces)
     status["flagged"] = [f["n"] for f in faces if f["flags"]]
     status["unassessed"] = [f["n"] for f in faces if "unknown" in f["flags"]]
-    status["review_complete"] = status["records_ok"] and status["confirmed"] == BATCH
+    status["review_complete"] = (status["records_ok"] and bool(faces) and not len(faces) % 2
+                                 and status["confirmed"] == len(faces))
     status["handoff_allowed"] = (status["review_complete"] and status["complete"]
                                  and status["closed"] and not status["synthetic"])
     return status
 
 
-def review_status(run_id, *, on_verified=None):
+def review_status(run_id, *, on_verified=None, on_total=None):
     folder = run_folder(run_id)
     run = _optional(folder / "run.json")
     job = _optional(folder / "job.json")
@@ -267,12 +270,13 @@ def review_status(run_id, *, on_verified=None):
         storage._regular(folder / "side-check.html")
     except FileNotFoundError:
         pass
-    status = verify_fast.status(folder, on_verified=on_verified)
+    status = verify_fast.status(folder, on_verified=on_verified, on_total=on_total)
     if (run != _optional(folder / "run.json") or job != _optional(folder / "job.json")):
         raise ValueError("Run changed during review")
     source = run.get("source", {})
     closed = (run.get("source_closed_ok") is True and source.get("closed") is True
-              and type(source.get("pending")) is int and source["pending"] == 0)
+              and type(source.get("pending")) is int and source["pending"] == 0
+              and (plan_from(run) is not None or source.get("feeder_empty") is True))
     live = (run_id.startswith("scan_") and run.get("mode") == "ScanTwenty"
             or run_id.startswith("replay_") and run.get("mode") == "Archive"
             and str(run.get("recorded_source")).startswith("scan_"))
@@ -280,7 +284,7 @@ def review_status(run_id, *, on_verified=None):
     faces = _warnings(run, status)
     unfinished_review = False
     try:
-        decisions, last, revision, has_cursor = _read_history(folder, manifest)
+        decisions, last, revision, has_cursor = _read_history(folder, manifest, len(faces))
         for n, decision in decisions.items():
             faces[n - 1].update(decision)
         records_ok = True
@@ -288,7 +292,9 @@ def review_status(run_id, *, on_verified=None):
         # Do not let an unreadable review journal hide the saved images.
         unfinished_review = isinstance(exc, _PendingDecision)
         decisions, last, revision, records_ok, has_cursor = {}, 1, 0, False, False
-    status.update(run=run_id, closed=closed, records_ok=records_ok, can_record=bool(run) and records_ok,
+    status.update(run=run_id, closed=closed, records_ok=records_ok,
+                  sheets=status.get("sheets", plan_from(run)), total_faces=len(faces),
+                  can_record=bool(run) and bool(faces) and records_ok,
                   faces=faces, revision=revision, history=_digest(decisions), unfinished_review=unfinished_review,
                   synthetic=not live or job.get("synthetic") is True, last_face=last, manifest=manifest,
                   has_cursor=has_cursor,
@@ -304,15 +310,18 @@ def record_decision(run_id, face, state, operator, reason="", expected_revision=
     folder = run_folder(run_id)
     run = _read_json(folder / "run.json", 4 * 1024**2)
     manifest = _digest(run)
+    total = storage.run_shape(folder)[1]
+    _face_number(face, total)
     if snapshot is not None:
-        decisions, _, revision, _ = _read_history(folder, manifest)
+        decisions, _, revision, _ = _read_history(folder, manifest, total)
         if (snapshot["run"] != run_id or snapshot["manifest"] != manifest
+                or len(snapshot["faces"]) != total
                 or snapshot["revision"] != revision or snapshot["history"] != _digest(decisions)):
             raise ValueError("Stale review")
     # Don't reread the entire batch for each individual GUI decision. Never
     # derive handoff eligibility from the cached inspection, even on edits.
     if (snapshot is None or state == "confirmed"
-            and sum(d["state"] == "confirmed" for d in decisions.values()) >= BATCH - 1):
+            and sum(d["state"] == "confirmed" for d in decisions.values()) >= total - 1):
         status = review_status(run_id, on_verified=on_verified)
     else:
         status = deepcopy(snapshot)
@@ -342,7 +351,7 @@ def record_decision(run_id, face, state, operator, reason="", expected_revision=
     status.update(revision=revision, last_face=face, history=_digest(current), has_cursor=False)
     _summarize(status)
     if status["review_complete"]:
-        persisted, _, version, _ = _read_history(folder, manifest)
+        persisted, _, version, _ = _read_history(folder, manifest, total)
         if version != revision or current != persisted:
             raise ValueError("Review revision changed")
     return status

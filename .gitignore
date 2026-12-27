@@ -6,6 +6,7 @@
 !/archive_source.py
 !/bridge.ps1
 !/channel.py
+!/scan_plan.py
 !/correction.py
 !/fast_batch.py
 !/fast_twenty.ps1

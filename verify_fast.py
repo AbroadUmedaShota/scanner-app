@@ -7,7 +7,8 @@ from pathlib import Path
 from compression import zstd
 
 import storage
-from channel import BATCH, key_for
+from channel import key_for
+from scan_plan import checked_total, plan_from, target_faces
 
 
 def check(valid, message):
@@ -19,7 +20,8 @@ def load(folder, filename):
     check(folder.parent == storage.root() and not folder.is_symlink() and not folder.is_junction(),
           "Outside local storage")
     path = folder / filename
-    check(not path.is_symlink() and path.is_file(), "Missing record")
+    check(storage._regular(path) <= (4 << 20 if filename == "run.json" else 65536),
+          "Invalid record")
     return json.loads(path.read_text(encoding="utf8"))
 
 
@@ -46,16 +48,28 @@ def decode(path, face):
     return data
 
 
-def validate(folder, run, raw_only=False):
+def validate(folder, run, raw_only=False, *, on_progress=None):
     """Before publication, compare actual files and independent receipts to the batch."""
-    _validate(folder, run, raw_only)
+    _validate(folder, run, raw_only, on_progress=on_progress)
 
 
-def _validate(folder, run, raw_only, *, state=None, on_verified=None):
+def _validate(folder, run, raw_only, *, state=None, on_verified=None, on_progress=None):
     mode = run["mode"]
     check(isinstance(run["issues"], list), "Invalid issue list")
     check(type(run["side_check"]["review_required"]) is bool, "Invalid review status")
     start = load(folder, "start.json")
+    total = checked_total(run)
+    sheets = plan_from(run)
+    check(("sheets" in start) == ("sheets" in run) and plan_from(start) == sheets,
+          "Scan plan mismatch")
+    if "sheets" in run:
+        requested = total if mode == "Archive" else target_faces(sheets)
+        check("total_faces" in run and "total_faces" in start and
+              type(start["total_faces"]) is type(requested) and start["total_faces"] == requested,
+              "Scan length mismatch")
+    job = storage._optional_record(folder / "job.json", 65536)
+    if job is not None:
+        check(plan_from(job) == sheets, "Job plan mismatch")
     check(mode in ("ScanTwenty", "Synthetic", "Archive") and
           start["mode"] == mode and start["run"] == run["directory"] == folder.name,
           "Wrong batch")
@@ -67,14 +81,16 @@ def _validate(folder, run, raw_only, *, state=None, on_verified=None):
     source = run["source"]
     check(run["source_closed_ok"] is True and source["closed"] is True and
           type(source["pending"]) is int and source["pending"] == 0, "Unconfirmed end of transfer")
-    expected = list(range(1, BATCH + 1))
-    check(len(source["transfers"]) == BATCH and all(
+    expected = list(range(1, total + 1))
+    check(len(source["transfers"]) == total and all(
         len(row) == 4 and row[0] == i and all(type(v) is int and v >= 0 for v in row)
         for i, row in enumerate(source["transfers"], 1)), "Transfer order mismatch")
     check(source["physical_scan"] is (mode == "ScanTwenty"), "Source mismatch")
-    check(len(run["faces"]) == BATCH, "Incomplete acquisition")
+    check(len(run["faces"]) == total, "Incomplete acquisition")
     if state is None:
-        state = storage.inspect_run(folder)
+        state = storage.inspect_run(folder, on_progress=on_progress)
+    check(state["sheets"] == sheets and state["total_faces"] == total,
+          "Receipt count mismatch")
     check(state["raw"] == expected and not state["unexpected_raw"] and
           not state["unexpected_ledger"], "Incomplete originals or invalid receipts")
     if not raw_only:
@@ -94,10 +110,14 @@ def _validate(folder, run, raw_only, *, state=None, on_verified=None):
         if mode == "ScanTwenty":
             check(face["bmp_bytes"] == 60023862, "Unexpected scanner frame")
         decode(folder / "raw" / (key + ".bmp.zst"), face)
+        if on_progress is not None:
+            on_progress()
         if on_verified is not None:
             on_verified(n)
     if mode == "Archive" and not raw_only:
-        prior = recovery_record(original(run["recorded_source"]))
+        prior = recovery_record(original(run["recorded_source"]), on_progress=on_progress)
+        check(plan_from(prior) == sheets and checked_total(prior) == total,
+              "Different acquisition plan")
         check(prior["profile_before"] == run["profile_before"], "Different acquisition settings")
         for old, new in zip(prior["faces"], run["faces"], strict=True):
             check(old["bmp_sha256"] == new["bmp_sha256"], "Different original")
@@ -115,9 +135,11 @@ def _recovery_header(run):
           "Unresolved acquisition or storage failure")
 
 
-def _recovery_corrections(folder, run, state):
+def _recovery_corrections(folder, run, state, on_progress=None):
     check(not state["unexpected_png"], "Unexpected correction files")
     for face in run["faces"]:
+        if on_progress is not None:
+            on_progress()
         path = folder / "png" / (face["id"] + ".png")
         receipt = state["png_receipts"].get(face["n"])
         if "png_sha256" in face:
@@ -134,21 +156,22 @@ def _recovery_corrections(folder, run, state):
                   "Damaged correction")
 
 
-def recovery_record(folder):
+def recovery_record(folder, *, on_progress=None):
     """Recheck the acquisition independently before replay or comparison."""
-    return _recovery_record(folder)
+    return _recovery_record(folder, on_progress=on_progress)
 
 
-def _recovery_record(folder, on_verified=None):
+def _recovery_record(folder, on_verified=None, on_progress=None):
     try:
-        before = _evidence(folder)
+        before = _evidence(folder, on_progress)
         run = load(folder, "run.json")
         _recovery_header(run)
-        initial = storage.inspect_run(folder)
-        _validate(folder, run, raw_only=True, state=initial, on_verified=on_verified)
-        state = storage.inspect_run(folder)
-        _recovery_corrections(folder, run, state)
-        _check_unchanged(folder, before, initial, state)
+        initial = storage.inspect_run(folder, on_progress=on_progress)
+        _validate(folder, run, raw_only=True, state=initial, on_verified=on_verified,
+                  on_progress=on_progress)
+        state = storage.inspect_run(folder, on_progress=on_progress)
+        _recovery_corrections(folder, run, state, on_progress)
+        _check_unchanged(folder, before, initial, state, on_progress)
         return run
     except Exception as exc:
         raise ValueError("Recovery on hold. Check originals, settings and closure.") from exc
@@ -178,13 +201,15 @@ def _verify(folder, reference, *, state=None, on_verified=None):
         raise ValueError("Batch not verified") from exc
 
 
-def _evidence(folder):
+def _evidence(folder, on_progress=None):
     """Detect edits and replacements around verification, without expanding images."""
     storage._run(folder)
     evidence = {}
     for directory in (folder, folder / "ledger", folder / "raw", folder / "png"):
         storage._directory(directory)
         for path in directory.iterdir():
+            if on_progress is not None and len(evidence) % 8 == 0:
+                on_progress()
             info = path.lstat()
             digest = None
             # inspect_run rehashes the image bytes. Also bind the exact records,
@@ -203,8 +228,8 @@ def _evidence(folder):
     return evidence
 
 
-def _check_unchanged(folder, before, initial, state):
-    check(state == initial and before == _evidence(folder),
+def _check_unchanged(folder, before, initial, state, on_progress=None):
+    check(state == initial and before == _evidence(folder, on_progress),
           "Acquisition changed during verification")
 
 
@@ -227,7 +252,7 @@ def _decisions(folder, state, notify):
                 review_required=run["side_check"]["review_required"])
 
 
-def status(folder, *, on_verified=None):
+def status(folder, *, on_verified=None, on_total=None):
     """Report verified faces in order. Only the returned flags authorize further work."""
     last = 0
 
@@ -245,6 +270,11 @@ def status(folder, *, on_verified=None):
     except (OSError, ValueError):
         before = None
     state = storage.inspect_run(folder)
+    if on_total is not None:
+        try:
+            on_total(state["total_faces"])
+        except Exception:
+            pass
     try:
         check(before is not None, "Unavailable acquisition evidence")
         decisions = _decisions(folder, state, notify)
@@ -253,10 +283,12 @@ def status(folder, *, on_verified=None):
         _check_unchanged(folder, before, initial, state)
     except (OSError, ValueError):
         decisions = dict(complete=False, replay_allowed=False, review_required=True)
-    result = {key: state[key] for key in ("raw", "png", "received", "pending", "missing", "unexpected")}
+    result = {key: state[key] for key in ("raw", "png", "received", "pending", "missing",
+                                          "unexpected", "sheets", "total_faces")}
     result["last_raw"] = max(state["raw"], default=None)
-    result["raw_unconfirmed"] = sorted(set(range(1, BATCH + 1)) - set(state["raw"]))
-    result["png_unconfirmed"] = sorted(set(range(1, BATCH + 1)) - set(state["png"]))
+    expected = set(range(1, state["total_faces"] + 1))
+    result["raw_unconfirmed"] = sorted(expected - set(state["raw"]))
+    result["png_unconfirmed"] = sorted(expected - set(state["png"]))
     result["check_sheets"] = sorted({(n + 1) // 2 for n in result["raw_unconfirmed"]})
     result.update(decisions)
     result["action"] = ("別出力へ再補正可能" if result["replay_allowed"] else

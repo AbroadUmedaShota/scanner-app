@@ -5,7 +5,8 @@ import time
 import cv2 as cv
 import numpy as np
 
-from channel import BATCH, clock, key_for
+from channel import clock, key_for
+from scan_plan import DEFAULT_SHEETS, MAX_SHEETS, validate_sheets
 
 SCENARIOS = ('normal', 'warning', 'missing_png', 'interrupted', 'mixed')
 WIDE_SHEETS = (2, 4, 5, 7, 10, 13, 15, 17, 19)
@@ -195,34 +196,46 @@ def _mixed_page(n, width, height):
 
 class _DemoPairs:
     """Known pairing from the generator only. No physical side inference."""
-    def __init__(self):
+    def __init__(self, sheets=DEFAULT_SHEETS):
+        self.sheets = sheets
+        self.received = 0
         self.pairs, self.failures, self.events = [], [], []
 
     def observe(self, row, raw):
         n = row['n']
+        self.received = n
         if n % 2 == 0:
             self.pairs.append(dict(sheet=n // 2, sides=[key_for(n - 2), key_for(n - 1)],
                                    completed_at=row['received_at'], status='consistent',
                                    simulated=True, used=[]))
 
     def summary(self):
-        missing = list(range(len(self.pairs) + 1, BATCH // 2 + 1))
+        sheets = self.sheets if self.sheets is not None else (self.received + 1) // 2
+        missing = list(range(len(self.pairs) + 1, sheets + 1))
         return dict(version='demo', simulated=True, pairs=self.pairs, events=[], alerts=[],
                     missing=missing, uncertain=[], order_review=[], failures=self.failures,
-                    review_required=bool(missing or self.failures))
+                    review_required=bool(self.sheets is None or missing or self.failures))
 
 
 class DemoSource:
     VERSION = 'practice-bmp-v1'
 
-    def __init__(self, scenario, *, replay=False, paced=False):
+    def __init__(self, scenario, *, replay=False, paced=False, sheets=DEFAULT_SHEETS,
+                 loaded_sheets=None):
         if scenario not in SCENARIOS:
             raise ValueError('Unknown practice case')
+        self.sheets = validate_sheets(sheets)
+        if loaded_sheets is not None and (sheets is not None or type(loaded_sheets) is not int
+                                          or not 0 <= loaded_sheets <= MAX_SHEETS):
+            raise ValueError('Invalid simulated feeder load')
+        self.loaded_sheets = (sheets if sheets is not None else
+                              DEFAULT_SHEETS if loaded_sheets is None else loaded_sheets)
+        self.total_faces = 2 * self.loaded_sheets
         self.profile = dict(synthetic=self.VERSION, scenario=scenario)
         self.scenario = scenario
         self.replay = replay
         self.paced = paced
-        self.monitor = _DemoPairs()
+        self.monitor = _DemoPairs(sheets)
         self.transfers = []
         self.started = None
         self.closed = False
@@ -249,7 +262,7 @@ class DemoSource:
     def get(self, i):
         if i != len(self.transfers) or self.closed:
             raise ValueError('Unexpected practice event')
-        if i >= BATCH or (self.scenario == 'interrupted' and i == 29):
+        if i >= self.total_faces or (self.scenario == 'interrupted' and i == min(29, self.total_faces - 1)):
             return None
         before = clock()
         n = i + 1
@@ -257,7 +270,8 @@ class DemoSource:
             # Give operators time to see progress and request a stop during practice.
             time.sleep(max(0, self.started + n * .12 - before))
         w, h, pad_x, pad_y, interpolation = self._frame_format(n)
-        skew = 4.8 if self.scenario in ('warning', 'mixed') and n in (7, 18, 33) else 1.9
+        skew = 4.8 if self.scenario in ('warning', 'mixed') and n in (
+            min(7, self.total_faces), 18, 33) else 1.9
         matrix = cv.getRotationMatrix2D((w / 2, h / 2), skew if n % 2 else -skew, 1)
         matrix[:, 2] += [pad_x // 2, pad_y // 2]
         page = _mixed_page(n, w, h) if self.scenario == 'mixed' else _page(n)
@@ -275,11 +289,12 @@ class DemoSource:
         if live:
             raise ValueError('Practice only')
         return dict(start=self.started, hz=10**9, closed=self.closed,
-                    pending=0, transfers=self.transfers)
+                    pending=0, transfers=self.transfers,
+                    feeder_empty=self.closed and len(self.transfers) == self.total_faces)
 
     def correct(self, raw, n):
         """Deskew a reduced practice frame. Never substitute for scanner geometry."""
-        if self.scenario == 'missing_png' and n == 15 and not self.replay:
+        if self.scenario == 'missing_png' and n == min(15, self.total_faces) and not self.replay:
             raise ValueError('Simulated correction failure')
         bmp_width = int.from_bytes(raw[18:22], 'little')
         w, h, pad_x, pad_y, interpolation = self._frame_format(n, bmp_width)

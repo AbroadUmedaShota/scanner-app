@@ -11,10 +11,14 @@ import shutil
 import stat
 from time import perf_counter, time_ns
 
-from channel import BATCH, key_for
+from channel import key_for
+from scan_plan import DEFAULT_SHEETS, MAX_FACES, plan_from, target_faces
 
 _MIB = 1 << 20
 _LIMIT = {"raw": 68 * _MIB, "png": 16 * _MIB}
+# Generated 24-bit frames are at most 1.9 million pixels before correction.
+# Never use this smaller allowance for an acquisition or a physical replay.
+_DEMO_LIMIT = {"raw": 8 * _MIB, "png": 6 * _MIB}
 _EXT = {"raw": ".bmp.zst", "png": ".png"}
 _PREFIX = {"ScanTwenty": "scan", "Archive": "replay", "Synthetic": "sim"}
 _SOURCE = Path(__file__).resolve().parent
@@ -24,17 +28,34 @@ class SpaceError(RuntimeError):
     """Safe to display without exposing the path."""
 
 
-def capacity(mode):
-    # Free space already excludes existing runs. Budget for one separate replay.
-    if mode not in _PREFIX:
+def capacity(mode, sheets=DEFAULT_SHEETS, *, practice=False):
+    # Unknown-length acquisitions start with a short window and grow as we read.
+    if mode not in _PREFIX or practice and mode == "ScanTwenty":
         raise ValueError("Invalid run mode")
-    plan = {k: v * BATCH for k, v in _LIMIT.items()}
-    plan["ledger"] = 8 * _MIB
+    count = target_faces(sheets) or 2 * DEFAULT_SHEETS
+    limits = _DEMO_LIMIT if mode == "Synthetic" or practice else _LIMIT
+    plan = {k: v * count for k, v in limits.items()}
+    plan["ledger"] = max(8 * _MIB, count * 32768)
     plan["replay"] = 0 if mode == "Archive" else sum(plan.values())
-    plan["working"] = sum(_LIMIT.values())
+    plan["working"] = sum(limits.values())
     plan["reserve"] = 1024 * _MIB
     plan["required"] = sum(plan.values())
     return plan
+
+
+def check_window(dest, faces):
+    """Reserve outstanding writes, a transfer margin and a full separate replay."""
+    # Allow a margin of six sheets, rounded up to whole sheets. Files
+    # already committed count against current free space, not against future writes.
+    count = min(MAX_FACES, max(2 * DEFAULT_SHEETS, 2 * ((len(faces) + 1) // 2) + 12))
+    demo = dest.name.startswith("sim_")
+    limits = _DEMO_LIMIT if demo else _LIMIT
+    required = capacity("Synthetic" if demo else "ScanTwenty", count // 2)["required"]
+    for face in faces:
+        for kind, limit in limits.items():
+            if kind + "_saved" in face:
+                required -= limit
+    _require(dest, required)
 
 
 def _require(path, required):
@@ -109,9 +130,10 @@ def _run(dest):
     _directory(dest)
 
 
-def create_run(mode):
+def create_run(mode, sheets=DEFAULT_SHEETS, *, practice=False):
+    required = capacity(mode, sheets, practice=practice)["required"]
     base = root()
-    _require(base, capacity(mode)["required"])
+    _require(base, required)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     dest = base / f"{_PREFIX[mode]}_{stamp}"
     dest.mkdir()
@@ -187,7 +209,7 @@ def atomic_json(path, obj):
 
 def _identity(r):
     n = r["n"]
-    if (type(n) is not int or not 1 <= n <= BATCH or r["id"] != key_for(n - 1)
+    if (type(n) is not int or not 1 <= n <= MAX_FACES or r["id"] != key_for(n - 1)
             or type(r["bmp_bytes"]) is not int or not 0 < r["bmp_bytes"] <= _LIMIT["raw"]
             or not re.fullmatch("[0-9a-f]{64}", r["bmp_sha256"])):
         raise ValueError("Invalid face identity")
@@ -202,7 +224,14 @@ def _record(dest, face, kind, **fields):
 
 def received(dest, r):
     _run(dest)
-    _record(dest, _identity(r), "received")
+    face = _identity(r)
+    start = _optional_record(dest / "start.json", 65536) or {}
+    limit = target_faces(plan_from(start))
+    if limit is None:
+        limit = start.get("total_faces") if start.get("mode") == "Archive" else MAX_FACES
+    if type(limit) is not int or not face["n"] <= limit <= MAX_FACES:
+        raise ValueError("Face outside the reserved run")
+    _record(dest, face, "received")
 
 
 def _read(path, dest, n, kind):
@@ -234,12 +263,55 @@ def save(dest, r, kind, blob):
     r.update({kind + "_" + k: v for k, v in values.items()})
 
 
-def inspect_run(dest):
-    """Rebuild image state read-only. A receipt and its file must both validate."""
+def _optional_record(path, limit):
+    try:
+        if _regular(path) > limit:
+            raise ValueError("Oversize scan record")
+    except FileNotFoundError:
+        return None
+    obj = json.loads(path.read_bytes())
+    if not isinstance(obj, dict):
+        raise ValueError("Invalid scan record")
+    return obj
+
+
+def run_shape(dest):
+    """Return the request and display range. This never authorizes completion."""
     _run(dest)
+    start = _optional_record(dest / "start.json", 65536)
+    job = _optional_record(dest / "job.json", 65536)
+    sheets = plan_from(start if start is not None else job or {})
+    if sheets is not None:
+        return sheets, target_faces(sheets)
+    # A replay knows its source length before it starts. A live read may lose
+    # its final summary to a crash. In that case, show the highest observed
+    # sheet including a missing back, without guessing where the feeder ended.
+    total = (start or {}).get("total_faces")
+    if total is None:
+        try:
+            total = (_optional_record(dest / "run.json", 4 << 20) or {}).get("total_faces")
+        except (OSError, ValueError):
+            total = None
+    if type(total) is not int or not 0 <= total <= MAX_FACES:
+        total = 0
+        for name in ("ledger", *_EXT):
+            folder = dest / name
+            _directory(folder)
+            for path in folder.iterdir():
+                match = re.match(r"([0-9]{2,3})_(front|back)\.", path.name)
+                if match:
+                    n = int(match[1]) * 2 - (match[2] == "front")
+                    if 0 < n <= MAX_FACES and path.name.startswith(key_for(n - 1) + "."):
+                        total = max(total, n)
+    return None, total + total % 2
+
+
+def inspect_run(dest, *, on_progress=None):
+    """Rebuild image state read-only. A receipt and its file must both validate."""
+    sheets, total = run_shape(dest)
     result = dict(received=[], raw=[], png=[], missing=[], pending=[], faces=[],
-                  png_receipts={})
-    keys = [key_for(i) for i in range(BATCH)]
+                  png_receipts={}, sheets=sheets, total_faces=total)
+    keys = [key_for(i) for i in range(total)]
     expected = {k: {key + ext for key in keys} for k, ext in _EXT.items()}
     expected["ledger"] = {f"{key}.{k}.json" for key in keys for k in ("received", *_EXT)}
     present = {}
@@ -250,9 +322,12 @@ def inspect_run(dest):
         result["unexpected_" + name] = bool(present[name] - allowed)
         result["invalid_" + name] = []
     result["unexpected"] = any(result["unexpected_" + name] for name in expected)
+    seen = {file.partition(".")[0] for names in present.values() for file in names}
     for n, key in enumerate(keys, 1):
+        if on_progress is not None:
+            on_progress()
         prefix = key + "."
-        if not any(file.startswith(prefix) for names in present.values() for file in names):
+        if key not in seen:
             result["missing"].append(n)
             continue
         try:

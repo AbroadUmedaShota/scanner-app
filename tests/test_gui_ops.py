@@ -76,7 +76,8 @@ class GuiOpsTests(unittest.TestCase):
         gui_ops.use_demo_storage()
         self.assertFalse(gui_ops.preflight('live')['ok'])
         self.assertTrue(gui_ops.preflight('demo')['ok'])
-        self.assertEqual(gui_ops.preflight('replay')['required'], storage.capacity('Archive')['required'])
+        self.assertEqual(gui_ops.preflight('replay')['required'],
+                         storage.capacity('Archive', practice=True)['required'])
         for free in (-1, 0):
             with patch.object(storage.shutil, 'disk_usage') as space:
                 space.return_value.free = free

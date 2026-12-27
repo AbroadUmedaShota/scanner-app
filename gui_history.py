@@ -10,6 +10,7 @@ import storage
 from gui_scope import RUN, guard_run
 from gui_tasks import Task
 from gui_theme import button, card, icon, label, set_kind
+from scan_plan import MAX_FACES, plan_from
 
 _PAGE_SIZE = 8
 _ID_KEYS = ("project", "box", "book", "bundle")
@@ -38,7 +39,7 @@ def _metadata(folder, name):
     try:
         guard_run(folder)
         path = folder / name
-        if storage._regular(path) <= 512 * 1024:
+        if storage._regular(path) <= (4 * 1024**2 if name == "run.json" else 4096):
             data = json.loads(path.read_bytes())
             if isinstance(data, dict):
                 return data
@@ -57,8 +58,9 @@ def _fields(folder):
     return {}
 
 
-def _summary(folder):
-    run = _metadata(folder, "run.json")
+def _summary(folder, run=None):
+    if run is None:
+        run = _metadata(folder, "run.json")
     if run.get("directory") != folder.name:
         if not run and not _metadata(folder, "start.json"):
             return "開始記録なし"
@@ -72,6 +74,23 @@ def _summary(folder):
     if run.get("report_saved") is not True or run.get("review_required") is not False:
         return "要確認"
     return "保存記録あり"
+
+
+def _counts(folder, run):
+    """Keep a requested sheet count distinct from receipts, even on interruption."""
+    if run.get("directory") != folder.name:
+        run = {}
+    record = run or _metadata(folder, "start.json") or _metadata(folder, "job.json")
+    if not record or not run and record.get("run") != folder.name:
+        return "不明"
+    try:
+        sheets = plan_from(record)
+    except ValueError:
+        return "条件不明"
+    plan = "すべて" if sheets is None else f"{sheets} 枚指定"
+    faces = run.get("faces")
+    received = f"{len(faces)} 面受信" if isinstance(faces, list) and len(faces) <= MAX_FACES else "受信不明"
+    return f"{plan}\n{received}"
 
 
 def _date(folder):
@@ -114,10 +133,11 @@ def history_page(index, *, include_warning=False):
     rows = []
     for folder in runs[index * _PAGE_SIZE:(index + 1) * _PAGE_SIZE]:
         fields = _fields(folder)
+        run = _metadata(folder, "run.json")
         source = {"sim": "デモ", "scan": "実機", "replay": "再補正"}[folder.name.split("_")[0]]
         identity = " / ".join(fields.get(key, "—") for key in _ID_KEYS[1:])
         rows.append((folder.name, _date(folder), source, fields.get("project", "—"),
-                     identity, fields.get("operator", "—"), _summary(folder)))
+                     identity, fields.get("operator", "—"), _counts(folder, run), _summary(folder, run)))
     page = rows, index, len(runs)
     return (*page, HISTORY_WARNING if rejected else "") if include_warning else page
 
@@ -159,7 +179,7 @@ class HistoryPage(QWidget):
         self.notice = label("保存時の集計を表示しています。実行を開くと、画像と記録を照合します。", "muted")
         self.notice.setWordWrap(True)
         inside.addWidget(self.notice)
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 7)
         self.table.setObjectName("historyTable")
         # Keep the action row on screen at compact heights. Additional runs
         # scroll inside the list, leaving the open and page buttons accessible.
@@ -168,15 +188,17 @@ class HistoryPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setHorizontalHeaderLabels(["実行日時  ↓", "種類", "案件コード", "箱 / 冊子 / 束", "担当", "保存時の記録（未照合）"])
+        self.table.setHorizontalHeaderLabels(["実行日時  ↓", "種類", "案件コード", "箱 / 冊子 / 束", "担当",
+                                              "条件 / 受信", "保存時（未照合）"])
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(43)
+        self.table.verticalHeader().setDefaultSectionSize(49)
+        self.table.setWordWrap(False)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setShowGrid(False)
         header = self.table.horizontalHeader()
-        header.setMinimumSectionSize(72)
+        header.setMinimumSectionSize(64)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for i, width in enumerate((176, 76, 150, 160, 112, 170)):
+        for i, width in enumerate((158, 64, 150, 120, 112, 106, 126)):
             self.table.setColumnWidth(i, width)
             if i in (2, 3, 4):
                 header.setSectionResizeMode(i, QHeaderView.ResizeMode.Stretch)
@@ -204,6 +226,15 @@ class HistoryPage(QWidget):
         controls.addWidget(self.open)
         inside.addLayout(controls)
         layout.addWidget(body, 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Leave a full, typical box/book/bundle identity visible on a small screen.
+        compact = self.width() < 940
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(3, QHeaderView.Fixed if compact else QHeaderView.Stretch)
+        if compact:
+            self.table.setColumnWidth(3, 120)
 
     def _selected(self):
         self.open.setEnabled(self.task is None and 0 <= self.table.currentRow() < len(self.ids))

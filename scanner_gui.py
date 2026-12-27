@@ -16,6 +16,7 @@ from gui_progress import ProgressPage
 from gui_review import ReviewPage
 from gui_tasks import Task
 from gui_theme import apply_theme, button, icon, label, set_kind
+from scan_plan import DEFAULT_SHEETS, MAX_SHEETS, plan_from, target_faces
 import storage
 
 _MODES = {"demo": "デモ  ·  実機なし", "library": "保存データ  ·  実機なし", "live": "実機取込  ·  fi-6400"}
@@ -30,7 +31,7 @@ def _scroll(page, maximum=1210):
     return area
 
 
-def _confirm(parent, title, summary, details, notice, action, *, live=False):
+def _confirm(parent, title, summary, details, notice, action, *, live=False, sheets=DEFAULT_SHEETS):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.setObjectName("deviceConfirmation" if live else "replayConfirmation")
@@ -54,7 +55,8 @@ def _confirm(parent, title, summary, details, notice, action, *, live=False):
     message.setFixedWidth(500)
     layout.addWidget(message)
     if live:
-        present = QCheckBox("20枚だけを載せ、担当者が本体の前で立ち会っています")
+        loaded = f"{sheets} 枚だけを載せ" if sheets is not None else f"原稿が {MAX_SHEETS} 枚以内と確認し"
+        present = QCheckBox(f"{loaded}、担当者が本体の前で立ち会っています")
         present.setObjectName("deviceAttendance")
         layout.addWidget(present)
     row = QHBoxLayout()
@@ -95,6 +97,7 @@ class MainWindow(QMainWindow):
         self.operator = ""
         self._acquired_run = ""
         self._acquired_fields = {}
+        self._active_sheets = DEFAULT_SHEETS
         self._from_progress = False
         self.setWindowTitle("Scan Desk  —  " + _MODES[mode])
         self.statusBar().hide()
@@ -134,6 +137,7 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(self.prepare_area)
             self.prepare.openRequested.connect(self.open_run)
             self.prepare.startRequested.connect(self._start)
+            self.prepare.planChanged.connect(self._fit_header)
             self.prepare.arrange(self.width(), self.height())
             self.show_prepare()
 
@@ -218,7 +222,20 @@ class MainWindow(QMainWindow):
         self.device_icon.setVisible(width >= 970 and self._show_device)
         self.device.setVisible(width >= 900 and self._show_device)
         separator = "   ·   " if width >= 970 else "  ·  "
-        self.device.setText(separator.join(("fi-6400", "カラー両面", "300 dpi", "20 枚")))
+        conditions = ["fi-6400", "カラー両面", "300 dpi"]
+        if getattr(self, "prepare", None):
+            page = self.stack.currentWidget()
+            if page is self.prepare_area:
+                sheets = self.prepare.plan()[0]
+                conditions.append("枚数を確認" if not self.prepare.count_valid() else
+                                  "すべて" if sheets is None else f"{sheets} 枚")
+            elif page is self.progress_area:
+                conditions.append("すべて" if self._active_sheets is None else f"{self._active_sheets} 枚")
+            elif page is self.review and self.review.status:
+                sheets = plan_from(self.review.status)
+                received = len(self.review.status.get("received", ()))
+                conditions.append(f"{sheets} 枚" if sheets is not None else f"すべて・{received} 面受信")
+        self.device.setText(separator.join(conditions))
 
     def _busy(self):
         return self.job is not None or self.confirming or self.review.is_busy()
@@ -331,11 +348,13 @@ class MainWindow(QMainWindow):
 
     def _start(self, fields, scenario):
         if (self._busy() or self.mode == "library" or self.stack.currentWidget() is not self.prepare_area
-                or not self.prepare.start.isEnabled() or fields != self.prepare.fields()
+                or not self.prepare.start.isEnabled() or not self.prepare.count_valid()
+                or fields != self.prepare.fields()
                 or scenario != self.prepare.scenario.currentData()):
             return
         expected = self.prepare.start_snapshot
-        if expected is None:
+        sheets, loaded = self.prepare.plan()
+        if expected is None or expected[2:] != (sheets, loaded):
             return
         if self.mode == "live":
             self.confirming = True
@@ -345,23 +364,28 @@ class MainWindow(QMainWindow):
                            f"箱　{fields['box']}　　　冊子　{fields['book']}　　　束　{fields['bundle']}")
                 if self.prepare.prior:
                     details += "\n同じ束の記録があります。前回の結果を確認してください。"
-                if not _confirm(self, "実機取込の確認", "fi-6400 で実際に給紙します", details,
+                plan = (f"枚数指定　{sheets} 枚（両面 {target_faces(sheets)} 面）" if sheets is not None else
+                        f"すべて　給紙台が空になるまで（上限 {MAX_SHEETS} 枚）")
+                if not _confirm(self, "実機取込の確認", f"fi-6400 で給紙します　{plan}", details,
                                 "前の処理の終了と排紙を確認し、余分な用紙を取り除いてください。\n"
-                                "無人での給紙は禁止です。開始後は画面から停止できません。停止は本体で行ってください。",
-                                "確認して給紙", live=True):
+                                "途中で追加せず、必ず立ち会ってください。停止は本体で行ってください。",
+                                "確認して給紙", live=True, sheets=sheets):
                     return
             finally:
                 self.confirming = False
                 self._nav()
             # Even an edit followed by an identical recheck invalidates this confirmation.
             if (expected is not self.prepare.start_snapshot or not self.prepare.start.isEnabled()
-                    or fields != self.prepare.fields() or scenario != self.prepare.scenario.currentData()):
+                    or not self.prepare.count_valid()
+                    or fields != self.prepare.fields() or scenario != self.prepare.scenario.currentData()
+                    or (sheets, loaded) != self.prepare.plan()):
                 self.prepare.require_recheck()
                 return
         if self.mode == "demo":
-            self._execute("demo", fields, scenario=scenario, pace_demo=True, expected_bundle=expected)
+            self._execute("demo", fields, scenario=scenario, pace_demo=True, expected_bundle=expected,
+                          sheets=sheets, loaded_sheets=loaded)
         else:
-            self._execute("live", fields, confirm_live=True, expected_bundle=expected)
+            self._execute("live", fields, confirm_live=True, expected_bundle=expected, sheets=sheets)
 
     def _replay(self, run_id):
         if (self._busy() or self.stack.currentWidget() is not self.review or run_id != self.review.run_id
@@ -398,7 +422,13 @@ class MainWindow(QMainWindow):
         if self.stack.currentWidget() is self.review:
             self.review.release_images()
         self.stack.setCurrentWidget(self.progress_area)
-        self.progress.begin(mode, options.get("recording"))
+        if mode == "replay":
+            self._active_sheets = plan_from(self.review.status)
+            total = self.review.status.get("total_faces")
+        else:
+            self._active_sheets = options["sheets"]
+            total = target_faces(self._active_sheets)
+        self.progress.begin(mode, options.get("recording"), sheets=self._active_sheets, total_faces=total)
         self._nav()
         self.job.start()
 

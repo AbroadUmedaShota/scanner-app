@@ -115,9 +115,10 @@ class TransferEvidenceTests(unittest.TestCase):
         # Construct just the log parser. Never initialize the device transport.
         ring = LocalRing.__new__(LocalRing)
         ring.returncode = 0
-        valid = ["CLOCK 10 1000 simulated", "Open 0", "enable 0"]
+        ring.sheets, ring.last = 20, 40
+        valid = ["Open 0", "XferCount 40", "CLOCK 10 1000 simulated", "enable 0"]
         for n in range(1, 41):
-            valid.extend(["xfer=6", f"TIMING {n} 0 0 {n}",
+            valid.extend(["xfer=6", f"TIMING {n} {n-1} {n-1} {n}",
                           f"EndXfer 0 count={40 - n}"])
         valid.extend(["disable 0", "disabled_ms=41", "Close 0"])
         ring.lines = valid

@@ -1,12 +1,23 @@
 """Numbered, paired thumbnails shared by acquisition and offline review."""
-from PySide6.QtCore import QRect, Qt, Signal, QSignalBlocker
+from collections import OrderedDict
+
+from PySide6.QtCore import QEvent, QRect, Qt, Signal, QSignalBlocker
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QScrollArea,
                                QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
-from channel import BATCH
 from gui_records import REASONS, STATES
 from gui_theme import ComboBox, button, label
+
+
+def configure_jump(jump, size, total):
+    """An open feeder has a navigable range but no denominator yet."""
+    with QSignalBlocker(jump):
+        jump.setSpecialValueText("" if size else "—")
+        jump.setRange(1 if size else 0, size)
+        jump.setSuffix(f" / {total}" if total else "")
+        sample = f"{size}{jump.suffix()}"
+        jump.setFixedWidth(max(66, jump.fontMetrics().horizontalAdvance(sample) + 16))
 
 
 class _Thumbnail(QToolButton):
@@ -89,7 +100,7 @@ class Rail(QFrame):
         title.setSpacing(8)
         self.heading = label("原稿一覧", "heading")
         title.addWidget(self.heading)
-        self.count = label(f"{BATCH//2} 枚", "muted")
+        self.count = label("", "muted")
         title.addWidget(self.count)
         title.addStretch()
         self.category = ComboBox()
@@ -131,35 +142,17 @@ class Rail(QFrame):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         container = QWidget()
         container.setObjectName("thumbList")
-        items = QVBoxLayout(container)
-        items.setContentsMargins(0, 0, 0, 0)
-        items.setSpacing(0)
         self.thumbs, self.sheets = {}, []
-        for sheet in range(1, BATCH // 2 + 1):
-            pair = QFrame()
-            pair.setObjectName("sheet")
-            self.sheets.append(pair)
-            row = QHBoxLayout(pair)
-            row.setContentsMargins(2, 0, 0, 0)
-            row.setSpacing(0)
-            number = label(f"{sheet:02}", "muted")
-            number.setFixedWidth(28)
-            number.setAlignment(Qt.AlignCenter)
-            row.addWidget(number)
-            for n in (sheet * 2 - 1, sheet * 2):
-                thumb = self.thumbs[n] = _Thumbnail(n)
-                thumb.clicked.connect(lambda _, number=n: self._request(number))
-                row.addWidget(thumb, 1)
-            items.addWidget(pair)
-        self.empty = label("該当する面はありません", "muted")
+        self._icons = OrderedDict()
+        self._rows, self._matching = [], set()
+        self.empty = label("該当する面はありません", "muted", container)
         self.empty.setAlignment(Qt.AlignCenter)
-        self.empty.setFixedHeight(52)
-        items.addWidget(self.empty)
-        items.addStretch()
         self.scroll.setWidget(container)
         layout.addWidget(self.scroll, 1)
         self.set_compact(False)
         self.reset()
+        self.scroll.viewport().installEventFilter(self)
+        self.scroll.verticalScrollBar().valueChanged.connect(self._mount)
         self.only.toggled.connect(self._filter)
         self.category.currentIndexChanged.connect(self._filter)
         self.all_button.clicked.connect(lambda: self.category.setCurrentIndex(0))
@@ -169,8 +162,10 @@ class Rail(QFrame):
         self.heading.setFixedHeight(35 if compact else 44)
         self.category.setFixedHeight(35 if compact else 28)
         self.columns.setFixedHeight(28 if compact else 34)
-        for sheet in self.sheets:
-            sheet.setFixedHeight(70 if compact else 84)
+        self._row_height = 70 if compact else 84
+        self._layout_rows()
+        if self._matching:
+            self.select(self._selected)
         self._title()
 
     def _title(self):
@@ -182,6 +177,9 @@ class Rail(QFrame):
 
     def reset(self):
         self._faces, self.matches, self._selected = {}, [], None
+        self._rows, self._matching = [], set()
+        self._icons.clear()
+        self.count.clear()
         with QSignalBlocker(self.only), QSignalBlocker(self.category):
             self.all_button.setChecked(True)
             self.category.setCurrentIndex(0)
@@ -189,71 +187,148 @@ class Rail(QFrame):
         self.only.setText("要確認 0")
         self.empty.hide()
         self.scroll.verticalScrollBar().setValue(0)
+        self.scroll.widget().setMinimumHeight(0)
         for sheet in self.sheets:
             self._highlight(sheet, False)
-            sheet.show()
-        for thumb in self.thumbs.values():
-            thumb.setIcon(QIcon())
-            thumb.setText("未確定" if self.progress else "…")
-            thumb.setToolTip("")
-            thumb.setAccessibleName("")
-            thumb.badge = ""
-            thumb.setEnabled(False)
-            thumb.setChecked(False)
+            sheet.hide()
+            for thumb in sheet.buttons:
+                thumb.setIcon(QIcon())
+                thumb.setText("未確定" if self.progress else "…")
+                thumb.setToolTip("")
+                thumb.setAccessibleName("")
+                thumb.badge = ""
+                thumb.setEnabled(False)
+                thumb.setChecked(False)
+                thumb.binding = None
 
     def _request(self, n):
-        self.thumbs[n].setChecked(n == self._selected)
-        self.faceRequested.emit(n)
+        if n in self.thumbs and n in self._matching:
+            self.thumbs[n].setChecked(n == self._selected)
+            self.faceRequested.emit(n)
 
     def set_faces(self, faces):
-        incoming = {f["n"]: (f["raw"], f["png"], f["state"], dict(f["flags"])) for f in faces}
-        if incoming == self._faces:
-            return
-        for n, (raw, png, state, flags) in incoming.items():
-            if incoming[n] == self._faces.get(n):
-                continue
-            thumb = self.thumbs[n]
-            sides = "表" if n % 2 else "裏"
-            hint = f"{(n+1)//2} 枚目・{sides}（転送順） {n}面　{STATES[state]}"
-            hint += "　" + "、".join(flags.values()) if flags else ""
-            if not raw and not png:
-                thumb.setIcon(QIcon())
-                thumb.setText("未確定")
-            elif thumb.icon().isNull():
-                thumb.setText("…")
-            thumb.setAccessibleName(hint)
-            thumb.setToolTip(hint)
-            thumb.badge = {"confirmed": ("✓", "#0c8055"), "hold": ("Ⅱ", "#885119"),
-                           "rescan": ("↻", "#ac3030")}.get(state, ("!", "#c36a05") if flags else "")
-            thumb.update()
-        self._faces = incoming
+        self._faces = {f["n"]: (f["raw"], f["png"], f["state"], dict(f["flags"])) for f in faces}
+        self._filter(notify=False)
+
+    def set_progress(self, size, raw, png, warnings):
+        warning = {"warning": "指摘あり・照合画面で理由を確認"}
+        self._faces = {n: (n in raw, n in png, "pending", warning if n in warnings else {})
+                       for n in range(1, size + 1)}
         self._filter(notify=False)
 
     def _filter(self, *_, notify=True):
         self._title()
         criterion = self.category.currentData()
-        issues = [n for n, (_, _, state, flags) in self._faces.items() if flags and state != "confirmed"]
+        issues = {n for n, (_, _, state, flags) in self._faces.items() if flags and state != "confirmed"}
         self.only.setText(f"要確認 {len(issues)}")
+        only = self.only.isChecked()
         self.matches = [n for n in sorted(self._faces)
-                        if (not self.only.isChecked() or n in issues)
+                        if (not only or n in issues)
                         and (not criterion or criterion in self._faces[n][3])]
-        for n, thumb in self.thumbs.items():
-            thumb.setEnabled(n in self.matches and (not self.progress or any(self._faces[n][:2])))
-        for i, sheet in enumerate(self.sheets):
-            sheet.setVisible(i * 2 + 1 in self.matches or i * 2 + 2 in self.matches)
+        self._matching = set(self.matches)
+        self._rows = list(dict.fromkeys((n + 1) // 2 for n in self.matches))
+        self.empty.setText("該当する面はありません" if self._faces else
+                           "受信待ち" if self.progress else "記録された面がありません")
         self.empty.setVisible(not self.matches)
+        self._layout_rows()
         if notify:
             self.filterChanged.emit()
 
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize and watched is self.scroll.viewport():
+            self.select(self._selected)
+        return super().eventFilter(watched, event)
+
+    def _layout_rows(self):
+        self.scroll.widget().setMinimumHeight(len(self._rows) * self._row_height)
+        self._mount()
+
+    def _new_row(self):
+        pair = QFrame(self.scroll.widget())
+        pair.setObjectName("sheet")
+        self.sheets.append(pair)
+        row = QHBoxLayout(pair)
+        row.setContentsMargins(2, 0, 0, 0)
+        row.setSpacing(0)
+        pair.number = label("", "muted")
+        pair.number.setFixedWidth(28)
+        pair.number.setAlignment(Qt.AlignCenter)
+        row.addWidget(pair.number)
+        pair.buttons = [_Thumbnail(0), _Thumbnail(0)]
+        for thumb in pair.buttons:
+            policy = thumb.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            thumb.setSizePolicy(policy)
+            thumb.binding = None
+            thumb.clicked.connect(lambda _, t=thumb: self._request(t.face))
+            row.addWidget(thumb, 1)
+
+    def _mount(self):
+        """Reuse a bounded set of paired buttons as the viewport moves."""
+        area = self.scroll.viewport()
+        self.empty.setGeometry(0, 0, area.width(), 52)
+        height = self._row_height
+        size = min(len(self._rows), max(20, area.height() // height + 4))
+        first = max(0, min(len(self._rows) - size, self.scroll.verticalScrollBar().value() // height - 1))
+        while len(self.sheets) < size:
+            self._new_row()
+        self.thumbs.clear()
+        for i, pair in enumerate(self.sheets):
+            if i >= size:
+                pair.hide()
+                continue
+            sheet = self._rows[first + i]
+            pair.setGeometry(0, (first + i) * height, area.width(), height)
+            pair.number.setText(f"{sheet:02}")
+            self._highlight(pair, sheet == ((self._selected or 0) + 1) // 2)
+            for n, thumb in zip((sheet * 2 - 1, sheet * 2), pair.buttons):
+                thumb.setVisible(n in self._faces)
+                if n in self._faces:
+                    self.thumbs[n] = thumb
+                    self._bind(thumb, n)
+            pair.show()
+
+    def _bind(self, thumb, n):
+        raw, png, state, flags = self._faces[n]
+        enabled = n in self._matching and (not self.progress or raw or png)
+        thumb.setChecked(n == self._selected)
+        binding = n, self._faces[n], enabled, self._icons.get(n)
+        if binding == thumb.binding:
+            return
+        thumb.binding, thumb.face = binding, n
+        thumb.setObjectName(f"face{n}")
+        thumb.setEnabled(enabled)
+        side = "表" if n % 2 else "裏"
+        hint = f"{(n+1)//2} 枚目・{side}（転送順） {n}面　{STATES[state]}"
+        hint += "　" + "、".join(flags.values()) if flags else ""
+        thumb.setAccessibleName(hint)
+        thumb.setToolTip(hint)
+        thumb.badge = {"confirmed": ("✓", "#0c8055"), "hold": ("Ⅱ", "#885119"),
+                       "rescan": ("↻", "#ac3030")}.get(state, ("!", "#c36a05") if flags else "")
+        if not raw and not png:
+            self._icons.pop(n, None)
+        image = self._icons.get(n)
+        thumb.setIcon(image or QIcon())
+        thumb.setText("未確定" if not raw and not png else "…" if image is None else
+                      "読込失敗" if image.isNull() else "")
+        thumb.update()
+
+    def has_image(self, n):
+        return n in self._icons
+
     def set_image(self, n, image):
-        thumb = self.thumbs[n]
+        if n not in self._faces:
+            return
         if image is not None and not image.isNull():
-            thumb.setIcon(QIcon(QPixmap.fromImage(image.scaled(
-                200, 200, Qt.KeepAspectRatio, Qt.SmoothTransformation))))
-            thumb.setText("")
+            self._icons[n] = QIcon(QPixmap.fromImage(image.scaled(
+                200, 200, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
         else:
-            thumb.setIcon(QIcon())
-            thumb.setText("読込失敗")
+            self._icons[n] = QIcon()
+        self._icons.move_to_end(n)
+        while len(self._icons) > max(64, 2 * len(self.thumbs)):
+            self._icons.popitem(last=False)
+        if n in self.thumbs:
+            self._bind(self.thumbs[n], n)
 
     def visible_faces(self):
         """Read thumbnails for visible rows only, including partial rows."""
@@ -276,13 +351,10 @@ class Rail(QFrame):
                 widget.update()
 
     def select(self, n):
-        if self._selected in self.thumbs:
-            self.thumbs[self._selected].setChecked(False)
-            self._highlight(self.sheets[(self._selected - 1) // 2], False)
         self._selected = n
-        if n in self.thumbs:
-            self.thumbs[n].setChecked(True)
-            sheet = self.sheets[(n - 1) // 2]
-            self._highlight(sheet, True)
-            self.scroll.widget().layout().activate()
-            self.scroll.ensureWidgetVisible(sheet, 0, 2)
+        if n in self._matching:
+            top = self._rows.index((n + 1) // 2) * self._row_height
+            bar = self.scroll.verticalScrollBar()
+            bottom = top + self._row_height - self.scroll.viewport().height()
+            bar.setValue(min(top, max(bottom, bar.value())))
+        self._mount()

@@ -1,4 +1,4 @@
-"""Offline review of a fixed twenty-sheet run. No acquisition or image editing."""
+"""Offline review of one recorded run. No acquisition or image editing."""
 from datetime import datetime
 from functools import partial
 from html import escape
@@ -8,12 +8,12 @@ from PySide6.QtGui import QDesktopServices, QShortcut
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLineEdit, QProgressBar, QPushButton,
                                QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
-from channel import BATCH
 from gui_canvas import Canvas
 from gui_records import (REASONS, STATES, read_image, record_decision, remember_face,
                          review_status, run_folder)
-from gui_review_rail import Rail
+from gui_review_rail import Rail, configure_jump
 from gui_theme import ComboBox, button, icon, label, set_kind
+from scan_plan import MAX_FACES, plan_from, target_faces
 
 
 def _row(layout, *widgets, padding=0, spacing=6):
@@ -67,6 +67,7 @@ class ReviewPage(QWidget):
     navChanged = Signal()
     _ready = Signal(int, int, str, int, object)
     _verified = Signal(int, int)
+    _total = Signal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -120,8 +121,9 @@ class ReviewPage(QWidget):
         self.verification.setAccessibleName("画像と記録の照合")
         self.verification.setTextVisible(False)
         self.verification.setFixedHeight(4)
-        self.verification.setRange(0, BATCH)
+        self.verification.setRange(0, 0)
         self.verification.hide()
+        self._total.connect(self._verification_total)
         self._verified.connect(self._verification_progress)
         layout.addWidget(self.verification)
         self.body = QWidget()
@@ -177,9 +179,8 @@ class ReviewPage(QWidget):
         self.jump.setAlignment(Qt.AlignCenter)
         self.jump.setAccessibleName("面番号")
         self.jump.setToolTip("面番号を指定（転送順）")
-        self.jump.setRange(1, BATCH)
+        self.jump.setRange(0, 0)
         self.jump.setKeyboardTracking(False)
-        self.jump.setSuffix(f" / {BATCH}")
         self.jump.setFixedSize(66, 32)
         self.jump.valueChanged.connect(self.select_face)
         self.position = label("", "muted")
@@ -344,6 +345,7 @@ class ReviewPage(QWidget):
         super().resizeEvent(event)
         compact = self.width() < 1120
         self.rail.set_compact(compact)
+        self.meter.setVisible(self.width() >= 970)
         self.position.setVisible(not compact)
         self.actions.setFixedHeight(49 if self.height() < 630 else 57)
         self.footer.setFixedHeight(34 if self.height() < 630 else 38)
@@ -437,7 +439,7 @@ class ReviewPage(QWidget):
         self._enable(False)
         self.run_id, self.status, self.fields = run_id, {}, {}
         self._fault = ""
-        self._focus_face = focus_face if type(focus_face) is int and 1 <= focus_face <= BATCH else None
+        self._focus_face = focus_face if type(focus_face) is int and 1 <= focus_face <= MAX_FACES else None
         self._n = 1
         self.matches, self._undo = [], []
         self._loaded.clear()
@@ -447,39 +449,53 @@ class ReviewPage(QWidget):
         self.reason.clear()
         self.rail.reset()
         self.canvas.focus_button.setChecked(False)
+        self.list_switch.setChecked(True)
         self._sidebar()
         self.canvas.set_mode("png")
+        self.canvas.set_layout_mode("auto")
         self.canvas.begin_face(1, "照合中…", "照合中…")
-        with QSignalBlocker(self.jump):
-            self.jump.setValue(1)
+        configure_jump(self.jump, 0, None)
         self.handoff.setText("受渡し不可")
         self.handoff.setToolTip("")
         self.undo.hide()
         self.held.hide()
         self.inspect.hide()
         self.stats.setText("照合中")
+        self.stats.setIcon(icon("eye"))
         self.remaining.setText("残り — 面")
+        self.remaining.setToolTip("")
+        self.approve.setText("確認して次へ")
+        self.hold.setText("保留")
+        self.verdict.setIcon(icon("info"))
         for item in (self.run_label, self.bundle, self.summary, self.flags, self.guidance, self.previous,
                      self.totals, self.state, self.blockers, self.position, self.detail, self.meter, self.verdict):
             item.setText("")
             item.setToolTip("")
         progress = self._start_verification("保存記録と画像を照合しています…")
         self.navChanged.emit()
-        self._submit("open", 0, partial(review_status, run_id, on_verified=progress), 5)
+        announce = partial(self._total.emit, self._generation)
+        self._submit("open", 0, partial(review_status, run_id, on_verified=progress, on_total=announce), 5)
 
-    def _start_verification(self, message):
+    def _start_verification(self, message, total=0):
+        self.verification.setRange(0, total)
         self.verification.setValue(0)
         self.verification.show()
         self._notice(message, "badge")
         return partial(self._verified.emit, self._generation)
 
+    def _verification_total(self, generation, total):
+        if generation == self._generation and not self.verification.isHidden() and 0 < total <= MAX_FACES:
+            self.verification.setRange(0, total)
+            self.message.setText(f"原画を照合中　0 / {total} 面")
+
     def _verification_progress(self, generation, n):
+        total = self.verification.maximum()
         if (generation != self._generation or self.verification.isHidden()
-                or not self.verification.value() < n <= BATCH):
+                or not self.verification.value() < n <= total):
             return
         self.verification.setValue(n)
-        step = "記録の最終確認中" if n == BATCH else "原画を照合中"
-        self.message.setText(f"{step}　{n} / {BATCH} 面")
+        step = "記録の最終確認中" if n == total else "原画を照合中"
+        self.message.setText(f"{step}　{n} / {total} 面")
 
     def _completed(self, generation, selection, key, n, result):
         if generation != self._generation:
@@ -498,9 +514,11 @@ class ReviewPage(QWidget):
                 self.navChanged.emit()
             return
         if key == "thumb":
+            self._thumbs_requested.discard(n)
             self.rail.set_image(n, result)
             if result is None:
                 self._load_failed(n)
+            self._queue_refresh()
             return
         if key not in ("open", "save"):
             if selection != self._selection or self._n not in self.matches:
@@ -531,19 +549,25 @@ class ReviewPage(QWidget):
             self.navChanged.emit()
             return
         self.status, self.fields = result, result["fields"]
+        total = len(result["faces"])
+        configure_jump(self.jump, total, total)
+        self.count.setText(f"{total} 面" if not total or total % 2 else f"{total // 2} 枚")
         self._enable(True)
         self.rail.set_faces(result["faces"])
         self.matches = self.rail.matches
         self._update_summary()
-        if key == "open":
+        if not total:
+            self._filter()
+        elif key == "open":
             # The acquisition operator in job.json is not evidence of who
             # reopened a run. History requires a reviewer on the first decision.
             focus = result["last_face"]
-            if self._focus_face:
+            if self._focus_face in self.matches:
                 focus = self._focus_face
             elif not result["revision"] and not result.get("has_cursor") and focus == 1 and result["flagged"]:
                 focus = result["flagged"][0]
-            self.select_face(focus, remember=bool(self._focus_face))
+            self.select_face(focus if focus in self.matches else self.matches[0],
+                             remember=self._focus_face in self.matches)
         else:
             previous, advance, undo = self._change
             if undo:
@@ -577,10 +601,13 @@ class ReviewPage(QWidget):
         self.stats.setText(saved)
         self.stats.setIcon(icon("good", "#0c8055") if data["complete"] else icon("warn", "#b25902"))
         self.meter.setText(f"受信 {len(data['received'])}　原画 {len(data['raw'])}　補正 {len(data['png'])}")
-        self.summary.setText(f"{closed} ・ {saved}　{self.meter.text()}")
+        total = len(data["faces"])
+        sheets = plan_from(data)
+        plan = "すべて" if sheets is None else f"{sheets} 枚指定"
+        self.summary.setText(f"{plan} ・ {closed} ・ {saved}\n{self.meter.text()} 面")
         self.summary.setToolTip(self.summary.text())
         self.meter.setToolTip(self.summary.text())
-        self.totals.setText(f"確認済み {data['confirmed']}/{BATCH}　保留 {data['hold']}　要再取込 {data['rescan']}"
+        self.totals.setText(f"確認済み {data['confirmed']}/{total}　保留 {data['hold']}　要再取込 {data['rescan']}"
                             f"\n未確認 {data['pending_count']}　判定不能 {len(data['unassessed'])}")
         message = ""
         if data["unfinished_review"]:
@@ -596,13 +623,16 @@ class ReviewPage(QWidget):
             else:
                 first = data["check_sheets"]
                 message = (f"{first[0]} 枚目からの排紙と保存記録を照合してください。" if first else "") + data["action"]
+        if not total or total % 2 or target_faces(sheets) not in (None, total):
+            message = ("受信した面がありません。" if not total else "両面の面数がそろっていません。") + "終了記録と排紙を確認してください。"
+            data["handoff_allowed"] = False
         if self._fault:
             data["handoff_allowed"] = False
         reasons = [self._fault or message]
         if not data["closed"]:
             reasons.append("機器の終了が未確認です。")
-        if not data["review_complete"]:
-            reasons.append("受渡しには全40面の確認が必要です。\n例外確認では他の面の判定は変わりません。")
+        if not data["review_complete"] and total:
+            reasons.append(f"受渡しには全{total}面の確認が必要です。\n例外確認では他の面の判定は変わりません。")
         if data["synthetic"]:
             reasons.append("デモのため受渡しはできません。")
         self.handoff.setText("受渡し可" if data["handoff_allowed"] else "受渡し不可")
@@ -627,18 +657,21 @@ class ReviewPage(QWidget):
         if (self._n in self.matches and kind != "both" and kind not in self._partners
                 and partner in self.canvas.surface.pages()):
             self._partners.add(kind)
-            if self.status["faces"][partner - 1][kind]:
+            if 1 <= partner <= len(self.status["faces"]) and self.status["faces"][partner - 1][kind]:
                 self._submit("partner_" + kind, partner, self._read(partner, kind), 1)
             else:
                 self.canvas.set_partner(kind, None, "保存未確定")
         for n in self.rail.visible_faces():
-            if n in self._thumbs_requested:
+            if self._thumbs_requested:
+                break
+            if self.rail.has_image(n):
                 continue
             face = self.status["faces"][n - 1]
             if face["png"] or face["raw"]:
                 self._thumbs_requested.add(n)
                 read = self._read(n, "png" if face["png"] else "raw")
                 self._submit("thumb", n, partial(_thumbnail, read))
+                break
         self._update_actions()
 
     def _filter(self):
@@ -652,7 +685,8 @@ class ReviewPage(QWidget):
             self.canvas.focus_button.setChecked(False)
             self.list_switch.setChecked(True)
             self._sidebar()
-            self.canvas.begin_face(self._n, "該当なし・絞り込みを解除", "該当なし・絞り込みを解除")
+            message = "該当なし・絞り込みを解除" if self.status["faces"] else "受信した面がありません"
+            self.canvas.begin_face(self._n, message, message)
             for item in (self.flags, self.previous, self.guidance, self.state, self.reason, self.position):
                 item.clear()
             self._update_actions()
@@ -775,6 +809,7 @@ class ReviewPage(QWidget):
     def _update_actions(self):
         if not self.status or not self.body.isEnabled():
             return
+        self.jump.setEnabled(bool(self.matches))
         self.prev.setEnabled(self._n in self.matches and self._n != self.matches[0])
         self.next.setEnabled(self._n in self.matches and self._n != self.matches[-1])
         queue, held = self._queue(), self._held()
@@ -885,8 +920,9 @@ class ReviewPage(QWidget):
         self.handoff.setText("受渡し不可")
         self.handoff.setToolTip("判定の保存を確認しています。")
         progress = None
-        if state == "confirmed" and self.status["confirmed"] >= BATCH - 1:
-            progress = self._start_verification("最後の判定を保存する前に全40面を再照合しています…")
+        total = len(self.status["faces"])
+        if state == "confirmed" and self.status["confirmed"] >= total - 1:
+            progress = self._start_verification(f"最後の判定を保存する前に全{total}面を再照合しています…", total)
         else:
             self._notice("確認記録を保存しています…", "badge")
         action = partial(record_decision, self.run_id, n, state, self.operator.text(), reason,

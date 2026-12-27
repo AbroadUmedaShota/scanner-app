@@ -1,17 +1,20 @@
-"""Preparation and local preflight for one fixed 20-sheet batch."""
+"""Prepare one duplex batch and bind local preflight to the selected plan."""
 from html import escape
 import os
 from pathlib import Path
 import unicodedata
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QFrame, QGridLayout, QHBoxLayout,
-                               QLabel, QLineEdit, QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QValidator
+from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QSizePolicy, QSpinBox, QStyle, QStyleOptionSpinBox,
+                               QVBoxLayout, QWidget)
 
 import gui_ops
 from gui_history import NO_MATCH, duplicate
 from gui_tasks import Task
 from gui_theme import ComboBox, button, card, icon, label, set_kind
+from scan_plan import DEFAULT_SHEETS, MAX_SHEETS, target_faces
 
 
 def next_bundle(value):
@@ -66,9 +69,59 @@ class _PathLabel(QLabel):
         self._fit()
 
 
+class _SheetCount(QSpinBox):
+    def validate(self, text, pos):
+        # Keep the whole draft editable. Rejecting an individual key would
+        # silently turn "501" into 50, or "1.5" into 15.
+        digits = text.removesuffix(self.suffix())
+        if not (digits.isascii() and digits.isdecimal() and len(digits) <= len(str(self.maximum()))
+                and self.minimum() <= int(digits) <= self.maximum()):
+            return QValidator.Intermediate, text, pos
+        return super().validate(text, pos)
+
+    def event(self, event):
+        # Qt otherwise restores the most recent valid prefix on Tab, when
+        # changing pages or when switching to the feeder-empty option.
+        if event.type() in (QEvent.FocusOut, QEvent.Hide, QEvent.Show) and not self.hasAcceptableInput():
+            draft = self.text()
+            handled = super().event(event)
+            self.lineEdit().setText(draft)
+            return handled
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not self.hasAcceptableInput():
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def stepBy(self, steps):
+        if self.hasAcceptableInput():
+            super().stepBy(steps)
+
+    def wheelEvent(self, event):
+        # Scrolling a short window must not silently change the next acquisition.
+        event.ignore()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionSpinBox()
+        self.initStyleOption(option)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        for sub, direction, bound in ((QStyle.SC_SpinBoxUp, -1, self.maximum()),
+                                      (QStyle.SC_SpinBoxDown, 1, self.minimum())):
+            rect = self.style().subControlRect(QStyle.CC_SpinBox, option, sub, self)
+            painter.setPen(QPen(QColor("#52647B" if self.value() != bound else "#C9D5E4"), 1.6))
+            middle = rect.center()
+            painter.drawPolyline([middle + QPoint(x, y * direction) for x, y in ((-4, -2), (0, 2), (4, -2))])
+        painter.end()
+
+
 class PreparePage(QWidget):
     startRequested = Signal(dict, str)
     openRequested = Signal(str)
+    planChanged = Signal()
 
     def __init__(self, mode, parent=None):
         super().__init__(parent)
@@ -86,6 +139,12 @@ class PreparePage(QWidget):
         self.setStyleSheet("""
             #preparePage QFrame[kind="card"] { border-radius: 8px; border: 1px solid #D8DFE8; }
             #preparePage QLineEdit, #preparePage QComboBox { padding: 5px 9px; }
+            #preparePage QSpinBox { padding: 4px 6px; font-weight: 600; }
+            #preparePage QSpinBox::up-button, #preparePage QSpinBox::down-button {
+                border: none; width: 21px; background: transparent; }
+            #preparePage QPushButton[plan="true"] { padding: 4px 7px; }
+            #preparePage QPushButton[plan="true"]:checked {
+                color: #134BC6; background: #E5EFFF; border-color: #87ADEB; }
             #preparePage QPushButton[kind="ghost"] { padding: 4px 8px; }
             #preparePage QLabel[kind="title"] { color: #101C2C; font-size: 22px; }
             #preparePage QLabel[kind="field"] { color: #526175; }
@@ -183,12 +242,41 @@ class PreparePage(QWidget):
     def _recipe(self):
         layout = self.recipe = QVBoxLayout()
         self.columns.addLayout(layout, 2)
-        _heading(layout, "読取条件", "tune").addWidget(label("20枚固定", "badge"))
+        self.plan_badge = label("", "badge")
+        _heading(layout, "読取条件", "tune").addWidget(self.plan_badge)
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        self.plan_group = QButtonGroup(self)
+        self.fixed_sheets = button("枚数指定")
+        self.all_sheets = button("すべて")
+        for item, name in ((self.fixed_sheets, "fixedSheets"), (self.all_sheets, "allSheets")):
+            item.setObjectName(name)
+            item.setProperty("plan", True)
+            item.setCheckable(True)
+            item.setFixedHeight(33)
+            self.plan_group.addButton(item)
+            row.addWidget(item, 1)
+        self.fixed_sheets.setChecked(True)
+        self.sheet_count = _SheetCount()
+        self.sheet_count.setObjectName("sheetCount")
+        self.sheet_count.setRange(1, MAX_SHEETS)
+        self.sheet_count.setValue(DEFAULT_SHEETS)
+        self.sheet_count.setSuffix(" 枚")
+        self.sheet_count.setAlignment(Qt.AlignCenter)
+        self.sheet_count.setFixedSize(88, 33)
+        row.addWidget(self.sheet_count)
+        layout.addLayout(row)
+        self.plan_hint = label("", "muted" if self.mode == "demo" else "warning")
+        self.plan_hint.setWordWrap(True)
+        layout.addWidget(self.plan_hint)
+        self.all_sheets.toggled.connect(self._plan_changed)
+        self.sheet_count.valueChanged.connect(self._plan_changed)
+        self._describe_plan()
+        self.sheet_count.lineEdit().textChanged.connect(self._draft_changed)
         recipe = self.settings = QGridLayout()
         recipe.setColumnStretch(1, 1)
         for i, (name, detail) in enumerate((
                 ("スキャナー", "fi-6400" + ("（想定）" if self.mode == "demo" else "")),
-                ("原稿", "20 枚　両面  /  40 面"),
                 ("画質", "300 dpi　24 bit カラー"),
                 ("補正", "四辺検出・傾き補正"),
                 ("保存", "原画と補正後の画像・白紙保持"))):
@@ -201,9 +289,9 @@ class PreparePage(QWidget):
         self.scenario.setAccessibleName("デモの内容")
         self.scenario.setObjectName("scenario")
         if self.mode == "demo":
-            for title, key in (("縦横混在・警告 3 面", "mixed"), ("標準・40 面", "normal"),
-                               ("警告あり・3 面", "warning"), ("補正画像の欠落・1 面", "missing_png"),
-                               ("途中で中断・29 面", "interrupted")):
+            for title, key in (("縦横混在・警告あり", "mixed"), ("標準", "normal"),
+                               ("警告あり", "warning"), ("補正画像の欠落", "missing_png"),
+                               ("途中で中断", "interrupted")):
                 self.scenario.addItem(title, key)
             self.scenario.currentIndexChanged.connect(self._cancel_quick)
             choice = QHBoxLayout()
@@ -212,9 +300,6 @@ class PreparePage(QWidget):
             layout.addLayout(choice)
         else:
             self.scenario.addItem("実機", "normal")
-            caution = label("原稿は20枚だけ載せてください。余分な用紙を取り除き、必ず本体の前で立ち会ってください。無人での給紙は禁止です。", "warning")
-            caution.setWordWrap(True)
-            layout.addWidget(caution)
         self.start = button("デモを開始" if self.mode == "demo" else "実機取込の確認へ", "primary")
         self.start.setObjectName("startButton")
         self.start.setIcon(icon("play", "white"))
@@ -224,6 +309,57 @@ class PreparePage(QWidget):
             self.start.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.start.clicked.connect(self._start)
         layout.addWidget(self.start)
+
+    def plan(self):
+        count = self.sheet_count.value()
+        if self.all_sheets.isChecked():
+            return None, count if self.mode == "demo" else None
+        return count, None
+
+    def count_valid(self):
+        return (self.mode == "live" and self.all_sheets.isChecked()) or self.sheet_count.hasAcceptableInput()
+
+    def _draft_changed(self):
+        # valueChanged does not fire on an invalid draft or on correcting
+        # it back to the same number.
+        if not self.count_valid() or not self._draft_valid:
+            self._plan_changed()
+
+    def _describe_plan(self):
+        sheets, loaded = self.plan()
+        self.sheet_count.setVisible(sheets is not None or loaded is not None)
+        name = "デモでセットする枚数" if loaded is not None else "読み取る枚数"
+        self.sheet_count.setAccessibleName(name)
+        self.sheet_count.setToolTip(f"{name}（1～{MAX_SHEETS} 枚）")
+        self._draft_valid = self.count_valid()
+        set_kind(self.plan_badge, "badge" if self._draft_valid else "danger")
+        if not self._draft_valid:
+            self.plan_badge.setText("枚数を確認")
+            self.plan_hint.setText(f"枚数は 1～{MAX_SHEETS} の整数で入力してください。")
+            return
+        if sheets is None:
+            self.plan_badge.setText("両面・すべて")
+            hint = f"給紙台が空になるまで（上限 {MAX_SHEETS} 枚）。"
+            if loaded is not None:
+                hint = f"合成 {loaded} 枚をセット。空になるまで（上限 {MAX_SHEETS} 枚）。"
+        else:
+            self.plan_badge.setText(f"両面  {target_faces(sheets)} 面")
+            hint = f"1～{MAX_SHEETS} 枚を指定できます。"
+            if self.mode == "live":
+                hint = f"{sheets} 枚だけ載せてください。"
+        if self.mode == "live":
+            hint += "途中追加禁止。必ず立ち会い、停止は本体で。"
+        self.plan_hint.setText(hint)
+
+    def _plan_changed(self):
+        self._describe_plan()
+        if not self._needs_refresh:
+            self.space.clear()
+            self.storage_status.setText("保存に必要な容量を確認しています…" if self._draft_valid else
+                                        "正しい枚数を入力すると保存先を確認します。")
+            set_kind(self.storage_status, "badge")
+        self._edited()
+        self.planChanged.emit()
 
     def arrange(self, width, height):
         narrow, compact, short = width < 780, height < 620 or width < 990, height < 520
@@ -237,7 +373,7 @@ class PreparePage(QWidget):
         self.page.setSpacing(0 if tiny else 6 if compact else 16)
         self.grid.setVerticalSpacing(0 if tiny else 2 if compact else 6)
         self.grid.setHorizontalSpacing(10 if compact else 16)
-        self.settings.setVerticalSpacing(7 if compact else 14)
+        self.settings.setVerticalSpacing(3 if tiny else 6 if compact else 11)
         self.settings.setHorizontalSpacing(8 if tiny else 12 if compact else 20)
         for layout in (self.work, self.storage, self.recipe):
             layout.setContentsMargins(*((10, 4, 10, 4) if tiny else (14, 7, 14, 7) if short else (18, 12, 18, 12) if compact
@@ -290,6 +426,10 @@ class PreparePage(QWidget):
         if self._needs_refresh:
             return
         self._invalidate()
+        if not self.count_valid():
+            self.debounce.stop()
+            self.match.setText("重複候補は未確認です。")
+            return
         self.debounce.start()
 
     def require_recheck(self):
@@ -307,11 +447,13 @@ class PreparePage(QWidget):
         self.refresh_button.setFocus()
 
     def _manual_refresh(self):
+        if not self.count_valid():
+            return
         self._needs_refresh = False
         self.refresh()
 
     def refresh(self):
-        if self._needs_refresh:
+        if self._needs_refresh or not self.count_valid():
             return
         self.debounce.stop()
         self._invalidate()
@@ -320,24 +462,25 @@ class PreparePage(QWidget):
         self.refresh_button.setEnabled(False)
         mode = self.mode
         fields = self.fields()
+        sheets, loaded = self.plan()
         valid = all(value and not any(unicodedata.category(c).startswith("C") for c in value)
                     for value in fields.values())
 
         def inspect(_):
-            probe = gui_ops.preflight(mode)
+            probe = gui_ops.preflight(mode, sheets=sheets)
             match = duplicate(fields) if valid and probe.get("ok") else None
             return probe, match
 
-        self._snapshot = fields
+        self._snapshot = fields, sheets, loaded
         self.task = Task(self, inspect, self._checked)
         self.task.start()
 
     def _checked(self):
         task, self.task = self.task, None
-        if self._needs_refresh:
+        if self._needs_refresh or not self.count_valid():
             self.refresh_button.setEnabled(True)
             return
-        if self._snapshot != self.fields():
+        if self._snapshot != (self.fields(), *self.plan()):
             self.refresh()
             return
         self.refresh_button.setEnabled(True)
@@ -345,10 +488,13 @@ class PreparePage(QWidget):
         path = str(self.probe.get("path") or "保存先不明")
         self.path.show_path(path)
         free = self.probe.get("free") if self.probe.get("path") and "不明" not in self.probe.get("reason", "") else None
-        self.space.setText(f"空き容量　{_space(free)}　　　必要容量　{_space(self.probe.get('required'))}")
+        needed = "開始に必要" if self.plan()[0] is None else "必要容量"
+        self.space.setText(f"空き容量　{_space(free)}　　　{needed}　{_space(self.probe.get('required'))}")
         ok = self.probe.get("ok") is True and bool(self.probe.get("path"))
         set_kind(self.storage_status, "success" if ok else "danger")
-        self.storage_status.setText("保存可能　実行ごとに別のフォルダーを作成します" if ok else
+        ready = ("開始可能　取込中も空き容量を確認します" if self.plan()[0] is None else
+                 "保存可能　実行ごとに別のフォルダーを作成します")
+        self.storage_status.setText(ready if ok else
                                     self.probe.get("reason") or "確認できません。保存先とアクセス権を確認してください。")
         if match:
             self.prior, text = match
@@ -359,7 +505,7 @@ class PreparePage(QWidget):
         uncertain = bool(match and match != ("", NO_MATCH))
         set_kind(self.match, "warning" if uncertain else "muted")
         self.acknowledge.setVisible(uncertain)
-        self.start_snapshot = (path, match) if ok and match else None
+        self.start_snapshot = (path, match, *self.plan()) if ok and match else None
         self._enable_start()
         quick_path, self._quick_path = self._quick_path, None
         if (self.mode == "demo" and self.isVisible() and quick_path and quick_path == path
@@ -367,9 +513,9 @@ class PreparePage(QWidget):
             self._start()
 
     def _enable_start(self):
-        self.start.setEnabled(self.start_snapshot is not None and not self.debounce.isActive()
+        self.start.setEnabled(self.count_valid() and self.start_snapshot is not None and not self.debounce.isActive()
                               and (self.acknowledge.isHidden() or self.acknowledge.isChecked()))
 
     def _start(self):
-        if self.start.isEnabled() and self.fields() == self._snapshot:
+        if self.start.isEnabled() and self.count_valid() and (self.fields(), *self.plan()) == self._snapshot:
             self.startRequested.emit(self.fields(), self.scenario.currentData())

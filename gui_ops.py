@@ -13,7 +13,7 @@ import uuid
 
 import fast_batch
 import gui_records
-from channel import BATCH
+from scan_plan import DEFAULT_SHEETS, MAX_FACES, MAX_SHEETS, checked_total, plan_from, target_faces, validate_sheets
 from gui_demo import DemoSource, SCENARIOS
 from gui_scope import check_practice_root, guard_run, overlap, practice_root
 import storage
@@ -50,12 +50,13 @@ def _location(mode):
     return path
 
 
-def preflight(mode):
+def preflight(mode, sheets=DEFAULT_SHEETS):
     """Local path and space only. Do not create folders, launch a scanner or read profiles."""
     result = dict(ok=False, path='', free=-1, required=0, reason='保存先の設定を確認してください。')
     try:
-        result['required'] = storage.capacity(MODES[mode])['required']
         path = _location(mode)
+        result['required'] = storage.capacity(
+            MODES[mode], sheets, practice=mode == 'replay' and path == practice_root())['required']
         result.update(path=str(path), reason=f'{path.drive} 空き容量不明')
         base = next(p for p in (path, *path.parents) if p.exists())
         free = shutil.disk_usage(base).free
@@ -96,24 +97,37 @@ def _existing(claim, job):
         raise RuntimeError('処理中または結果不明です。履歴を確認してください。')
     name = marker.read_text(encoding='ascii')
     folder = gui_records.run_folder(name)
-    if (storage._regular(folder / 'job.json') > 4096
-            or verify_fast.load(folder, 'job.json') != dict(job, run=name)):
+    prior = gui_records._read_json(folder / 'job.json')
+    prior['sheets'] = plan_from(prior)
+    if 'loaded_sheets' in prior:
+        validate_sheets(prior['loaded_sheets'])
+    if prior != dict(job, run=name):
         raise ValueError('要求IDと記録が一致しません。')
     return name
 
 
-def _progress_event(event, run):
+def _progress_event(event, run, sheets=DEFAULT_SHEETS):
     """Copy only bounded progress facts. Counts alone never identify a face."""
+    target = target_faces(sheets)
+    limit = target or MAX_FACES
     if (not isinstance(event, dict) or event.get('run') != run
             or event.get('phase') not in ('receiving', 'saving', 'verifying')
             or not all(type(event.get(k)) is int and event[k] >= 0
                        for k in ('received', 'raw', 'png', 'pending_bytes'))
-            or not max(event['raw'], event['png']) <= event['received'] <= BATCH
+            or not max(event['raw'], event['png']) <= event['received'] <= limit
             or not isinstance(event.get('warnings'), list)
-            or not all(type(n) is int and 1 <= n <= BATCH for n in event['warnings'])):
+            or not all(type(n) is int and 1 <= n <= limit for n in event['warnings'])):
         return None
     row = {k: event[k] for k in ('run', 'phase', 'received', 'raw', 'png',
                                 'pending_bytes', 'warnings')}
+    if 'sheets' in event or 'total_faces' in event:
+        total = event.get('total_faces')
+        if (type(event.get('sheets')) is not type(sheets) or event.get('sheets') != sheets or
+                target is not None and (type(total) is not int or total != target) or
+                target is None and total is not None and
+                (type(total) is not int or total != row['received'] or total < 2 or total % 2)):
+            return None
+        row.update(sheets=sheets, total_faces=total)
     for kind in ('raw', 'png'):
         key = kind + '_faces'
         if key not in event:
@@ -127,33 +141,38 @@ def _progress_event(event, run):
     return row
 
 
-def _launch(dest, emit):
+def _launch(dest, emit, sheets=DEFAULT_SHEETS):
     """Only after explicit confirmation. Keep the existing checks and mutex in the launcher."""
     ps = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     launcher = Path(__file__).resolve().with_name('fast_twenty.ps1')
+    validate_sheets(sheets)
+    selection = (['-ScanTwenty'] if sheets == DEFAULT_SHEETS else
+                 ['-Scan', '-AllSheets'] if sheets is None else ['-Scan', '-Sheets', str(sheets)])
     args = [str(ps), '-NoProfile', '-NonInteractive', '-File', str(launcher),
-            '-ScanTwenty', '-GuiRun', dest.name]
+            *selection, '-GuiRun', dest.name]
     with subprocess.Popen(args, cwd=launcher.parent, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           creationflags=subprocess.CREATE_NO_WINDOW) as child:
         for line in child.stdout:
             # The launcher also writes fixed notices. Never forward arbitrary text.
             try:
-                event = _progress_event(json.loads(line), dest.name)
+                event = _progress_event(json.loads(line), dest.name, sheets)
                 if event is not None:
                     emit(event)
             except (KeyError, ValueError):
                 continue
         if child.wait() != 0:
             raise RuntimeError('実機処理が正常に終了していません。保存記録と機器を確認してください。')
-    # A zero exit and 40 progress events do not prove transfer closure.
+    # Exit and progress alone do not prove transfer closure.
     try:
         guard_run(dest)
         run = gui_records._read_json(dest / 'run.json', 4 * 1024**2)
         source = run['source']
-        if (run['mode'] != 'ScanTwenty' or run['source_closed_ok'] is not True
+        if (run['mode'] != 'ScanTwenty' or plan_from(run) != sheets
+                or run['source_closed_ok'] is not True
                 or source['physical_scan'] is not True or source['closed'] is not True
                 or type(source['pending']) is not int or source['pending'] != 0
+                or checked_total(run) != len(run['faces']) or len(source['transfers']) != len(run['faces'])
                 or run['raw_complete'] is not True or run['transfer_and_write_complete'] is not True
                 or run['report_saved'] is not True or run['issues']):
             raise ValueError('Unconfirmed transfer')
@@ -172,7 +191,8 @@ def _bundle_snapshot(path, fields, skip_run):
 
 
 def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=None,
-            request_id, confirm_live=False, pace_demo=False, expected_bundle=None):
+            request_id, confirm_live=False, pace_demo=False, expected_bundle=None,
+            sheets=DEFAULT_SHEETS, loaded_sheets=None):
     """Execute once per local request ID. Returns a run name, never a completion verdict."""
     if (mode not in MODES or scenario not in SCENARIOS or mode != 'demo' and scenario != 'normal'
             or not isinstance(request_id, str)
@@ -180,6 +200,14 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
             or (mode == 'replay') != (recording is not None)
             or mode == 'live' and (confirm_live is not True or expected_bundle is None)):
         raise ValueError('開始条件を確認してください。')
+    validate_sheets(sheets)
+    if loaded_sheets is not None:
+        if mode != 'demo' or sheets is not None:
+            raise ValueError('仮の原稿枚数はデモの「すべて」で指定してください。')
+        validate_sheets(loaded_sheets)
+    elif mode == 'demo' and sheets is None:
+        loaded_sheets = DEFAULT_SHEETS
+    budget = sheets
     path = _location(mode)
     synthetic = path == practice_root()
     if mode == 'replay':
@@ -188,6 +216,11 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
                 prefix + r'_[0-9]{8}_[0-9]{6}_[0-9]{6}', recording):
             raise ValueError('保存先と取得元が一致しません。')
         folder = gui_records.run_folder(recording)
+        record = gui_records._optional(folder / 'run.json')
+        if sheets != DEFAULT_SHEETS:
+            raise ValueError('再補正では元の枚数を使用します。')
+        sheets = plan_from(record)
+        budget = checked_total(record) // 2
         original = gui_records._optional(folder / 'job.json')
         if original and original.get('run') != recording:
             raise ValueError('取得元を確認してください。')
@@ -202,14 +235,16 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
                 raise ValueError('デモの取得条件を確認してください。')
     identity = {} if mode == 'replay' and fields == {} else _identity(fields)
     job = dict(request_id=request_id, mode=mode, scenario=scenario, recording=recording,
-               fields=identity, synthetic=synthetic)
+               fields=identity, synthetic=synthetic, sheets=sheets)
+    if loaded_sheets is not None:
+        job['loaded_sheets'] = loaded_sheets
     claims = path / '.requests'
     claim = claims / request_id
     if claims.exists():
         storage._directory(claims)
         if claim.exists():
             return _existing(claim, job)
-    plan = preflight(mode)
+    plan = preflight(mode, budget)
     if not plan['ok']:
         raise storage.SpaceError(plan['reason'])
 
@@ -218,6 +253,12 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
             return
         try:
             current = _bundle_snapshot(_location(mode), identity, skip_run)
+            if len(expected_bundle) == 4:
+                validate_sheets(expected_bundle[2])
+                validate_sheets(expected_bundle[3])
+                current = (*current, sheets, loaded_sheets)
+            elif sheets != DEFAULT_SHEETS or loaded_sheets is not None:
+                raise BundleChanged('Unconfirmed scan plan')
         except (OSError, ValueError, KeyError, TypeError):
             raise BundleChanged('Cannot recheck the bundle') from None
         if current != expected_bundle or current[0] != str(path):
@@ -241,10 +282,11 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
             pass  # Closing the observer cannot discard a received page.
 
     def reserve():
-        folder = storage.create_run(MODES[mode])
+        folder = storage.create_run(MODES[mode], budget, practice=mode == 'replay' and synthetic)
         storage.atomic_json(folder / 'job.json', dict(job, run=folder.name))
         storage._commit(claim / 'run', folder.name.encode('ascii'))
         emit(dict(run=folder.name, phase='preparing', received=0, raw=0, png=0,
+                  sheets=sheets, total_faces=target_faces(budget),
                   pending_bytes=0, warnings=[]))
         # Two windows may both have observed an empty history. Publish our
         # reservation first, then reject a competing one before launching.
@@ -255,18 +297,19 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
         dest = reserve()
         if cancel.is_set():
             raise RuntimeError('開始前に取り消しました。')
-        _launch(dest, emit)
+        _launch(dest, emit, sheets)
     else:
-        source = DemoSource(scenario, paced=pace_demo) if mode == 'demo' else None
+        source = (DemoSource(scenario, paced=pace_demo, sheets=sheets, loaded_sheets=loaded_sheets)
+                  if mode == 'demo' else None)
         dest = fast_batch.run(MODES[mode], recording, source=source, reserve=reserve,
-                              on_progress=emit, cancel=cancel)
+                              on_progress=emit, cancel=cancel, sheets=sheets)
     return dest.name
 
 
 def _public(status):
     """Allowlisted facts only. In particular, no fields, review reasons or paths."""
     return {k: status[k] for k in (
-        'run', 'synthetic', 'received', 'raw', 'png', 'pending', 'missing', 'complete',
+        'run', 'synthetic', 'sheets', 'total_faces', 'received', 'raw', 'png', 'pending', 'missing', 'complete',
         'review_required', 'replay_allowed', 'confirmed', 'pending_count', 'hold', 'rescan',
         'revision', 'flagged', 'records_ok', 'review_complete', 'handoff_allowed')}
 
@@ -276,6 +319,13 @@ def main(argv=None):
     actions = parser.add_subparsers(dest='action', required=True)
     demo = actions.add_parser('demo', help='Generate an offline practice run')
     demo.add_argument('--scenario', choices=SCENARIOS, default='normal')
+    selection = demo.add_mutually_exclusive_group()
+    selection.add_argument('--sheets', metavar='N', action='append',
+                           help=f'Scan a fixed number of sheets (1 to {MAX_SHEETS})')
+    selection.add_argument('--all-sheets', action='count', default=0,
+                           help='Simulate a read until the feeder is empty')
+    demo.add_argument('--loaded-sheets', metavar='N', action='append',
+                      help='Number of simulated sheets for --all-sheets')
     replay = actions.add_parser('replay', help='Correct saved originals into a new folder')
     status = actions.add_parser('status', help='Verify images and review status')
     decide = actions.add_parser('decide', help='Practice only. JSON stdin: face, state, operator, reason, revision')
@@ -287,6 +337,18 @@ def main(argv=None):
         cmd.add_argument('--request-id', default=None, help='UUID4 as 32 lowercase hex digits')
     args = parser.parse_args(argv)
     try:
+        options = {}
+        if args.action == 'demo':
+            if args.all_sheets > 1 or args.loaded_sheets and not args.all_sheets:
+                raise ValueError('Invalid practice options')
+            if args.all_sheets:
+                options['sheets'] = None
+            for key in ('sheets', 'loaded_sheets'):
+                values = getattr(args, key)
+                if values is not None:
+                    if len(values) != 1 or not re.fullmatch(r'[1-9][0-9]{0,2}', values[0]):
+                        raise ValueError('Invalid sheet count')
+                    options[key] = validate_sheets(int(values[0]))
         if not getattr(args, 'records', False):
             use_demo_storage()
         else:
@@ -300,7 +362,7 @@ def main(argv=None):
                       dict(project='DEMO-001', box='01', book='001', bundle='01', operator='担当A'))
             name = run_job(args.action, fields, lambda _: None, threading.Event(),
                            request_id=rid, scenario=getattr(args, 'scenario', 'normal'),
-                           recording=original)
+                           recording=original, **options)
         else:
             name = args.run
         result = gui_records.review_status(name)

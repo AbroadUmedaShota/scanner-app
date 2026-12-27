@@ -85,7 +85,8 @@ class StudioReviewTests(unittest.TestCase):
         real = gui_review.review_status
         gate = threading.Event()
 
-        def paused(run, *, on_verified):
+        def paused(run, *, on_verified, on_total=None):
+            on_total(40)
             on_verified(11)
             on_verified(7)
             gate.wait(5)

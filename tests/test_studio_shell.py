@@ -31,7 +31,7 @@ class _Progress(QWidget):
     def arrange(self, height):
         pass
 
-    def begin(self, mode, recording):
+    def begin(self, mode, recording, **options):
         self.mode, self.run_id, self.manual_face = mode, "", None
 
     def finish(self, run_id, message):
@@ -179,7 +179,7 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(self.jobs.call_args.args[:2], ("demo", dict(original, bundle="002")))
         self.assertEqual(self.jobs.call_args.kwargs["scenario"], "mixed")
         self.assertEqual(self.jobs.call_args.kwargs["expected_bundle"],
-                         (self.probe.return_value["path"], ("", gui_history.NO_MATCH)))
+                         (self.probe.return_value["path"], ("", gui_history.NO_MATCH), 20, None))
         self.assertIs(window.stack.currentWidget(), window.progress)
 
     def test_duplicate_requires_manual_review_and_acknowledgment_expires_on_edit(self):

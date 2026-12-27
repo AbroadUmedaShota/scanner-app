@@ -6,12 +6,12 @@ from PySide6.QtGui import QShortcut
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QProgressBar, QSizePolicy,
                                QSpinBox, QVBoxLayout, QWidget)
 
-from channel import BATCH
 from gui_canvas import Canvas
 from gui_records import read_image
-from gui_review_rail import Rail
+from gui_review_rail import Rail, configure_jump
 from gui_tasks import Task
 from gui_theme import button, icon, label, set_kind
+from scan_plan import DEFAULT_SHEETS, MAX_FACES, target_faces
 
 _PHASES = {"preparing": "準備中", "receiving": "受信中", "saving": "保存処理中",
            "verifying": "保存記録を照合中", "stopping": "停止処理中"}
@@ -47,7 +47,6 @@ class ProgressPage(QWidget):
         self.timer = QTimer(self, interval=250)
         self.timer.timeout.connect(self._tick)
         self.rail = Rail(progress=True)
-        self.rail.count.setText(f"予定 {BATCH//2} 枚")
         self._refresh = QTimer(self, interval=0, singleShot=True)
         self._refresh.timeout.connect(self._pump)
         self.rail.scroll.verticalScrollBar().valueChanged.connect(lambda _: self._refresh.start())
@@ -84,12 +83,11 @@ class ProgressPage(QWidget):
         self.next = _navigation_icon("right", "次の面  Alt+→")
         self.next.clicked.connect(lambda: self._step(1))
         self.jump = QSpinBox()
-        self.jump.setRange(1, BATCH)
+        self.jump.setRange(0, 0)
         self.jump.setButtonSymbols(QSpinBox.NoButtons)
         self.jump.setKeyboardTracking(False)
         self.jump.setAlignment(Qt.AlignCenter)
         self.jump.setAccessibleName("面番号")
-        self.jump.setSuffix(f" / {BATCH}")
         self.jump.setFixedSize(66, 32)
         self.jump.setStyleSheet("QSpinBox {padding:0; border-color:transparent; background:white;}"
                                 "QSpinBox:focus {border-color:#1559cc;}")
@@ -145,12 +143,14 @@ class ProgressPage(QWidget):
             value = self.values[key] = label("", "field")
             value.setObjectName(key + "Count")
             bar = self.bars[key] = QProgressBar()
-            bar.setRange(0, BATCH)
+            bar.setRange(0, 1)
             bar.setObjectName(key + "Bar")
             bar.setAccessibleName(title + "面数")
             bar.setTextVisible(False)
             bar.setFixedHeight(5)
+            bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             bar.setMaximumWidth(75)
+            value.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
             row.addWidget(value)
             row.addWidget(bar, 1)
         self.warning = button("要確認 0", "ghost")
@@ -167,9 +167,8 @@ class ProgressPage(QWidget):
         layout.addLayout(detail)
         self.queue = label("", "muted")
         self.queue.setObjectName("backlog")
-        detail.addWidget(self.queue)
-        detail.addSpacing(12)
-        detail.addStretch()
+        self.queue.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        detail.addWidget(self.queue, 3)
         self.context = label("", "muted")
         self.context.setObjectName("progressContext")
         detail.addWidget(self.context)
@@ -211,12 +210,12 @@ class ProgressPage(QWidget):
             self.rail.select(self._selected)
             self._refresh.start()
 
-    def begin(self, mode, recording=None):
+    def begin(self, mode, recording=None, *, sheets=DEFAULT_SHEETS, total_faces=None):
         self._generation += 1
         self.mode, self.run_id = mode, ""
         self._selected = self.manual_face = None
         self._available = {"raw": set(), "png": set()}
-        self._failed, self._thumbs = set(), set()
+        self._failed = set()
         self._following = True
         self.stopping = False
         self.rail.reset()
@@ -228,11 +227,11 @@ class ProgressPage(QWidget):
         self.list_switch.setEnabled(True)
         set_kind(self.phase, "badge")
         self.started = self.updated = monotonic()
-        self.state = dict(phase="preparing", received=0, raw=0, png=0, warnings=[], pending_bytes=0)
+        self.state = dict(phase="preparing", received=0, raw=0, png=0, warnings=[], pending_bytes=0,
+                          sheets=sheets, total_faces=target_faces(sheets) if total_faces is None else total_faces)
         self.identity.setText(f"元の実行　{recording}" if recording else "実行IDを発行中")
         self.identity.setToolTip(self.identity.text())
-        self.context.setText({"live": "搬送枚数不明", "replay": "再補正・機器なし", "demo": "デモ"}[mode]
-                             + f"　検品未確認 {BATCH} 面")
+        self.phase.setToolTip("")
         self.hint.setToolTip("")
         self.follow.hide()
         self.stop.setVisible(mode != "live")
@@ -253,14 +252,26 @@ class ProgressPage(QWidget):
             self.identity.setText(self.run_id)
             self.identity.setToolTip(self.run_id)
             self.phase.setToolTip(self.run_id)
+        total = self.state["total_faces"]
+        received = self.state["received"]
+        size = min(MAX_FACES, max(received, total or 0))
+        self.context.setText({"live": "搬送枚数不明", "replay": "再補正・機器なし", "demo": "デモ"}[self.mode]
+                             + (f"　検品未確認 {total} 面" if total is not None else "　すべて・総面数未確定"))
+        plan = self.state["sheets"]
+        self.rail.count.setText(f"予定 {plan} 枚" if plan is not None else
+                                f"{total} 面" if total is not None else "すべて")
+        configure_jump(self.jump, size, total)
         for key, title in (("received", "受信"), ("raw", "原画"), ("png", "補正")):
             count = self.state[key]
-            self.bars[key].setValue(count)
-            self.values[key].setText(f"{title}  {count} / {BATCH}")
+            bar = self.bars[key]
+            bar.setVisible(bool(total))
+            bar.setRange(0, max(size, 1))
+            bar.setValue(count)
+            self.values[key].setText(f"{title}  {count} / {total}" if total else f"{title}  {count} 面")
         phase = self.state["phase"]
         if self.stopping:
             self.phase.setText("停止処理中" if phase == "stopping" else "停止要求済み")
-        elif phase == "receiving" and self.state["received"] == BATCH:
+        elif phase == "receiving" and total and received == total:
             self.phase.setText("保存処理中")
         else:
             self.phase.setText(_PHASES.get(phase, "状態を確認中"))
@@ -269,11 +280,9 @@ class ProgressPage(QWidget):
         warnings = self.state["warnings"]
         self.warning.setText(f"要確認 {len(warnings)}")
         self.warning.setEnabled(bool(self._issues()))
-        self.warning.setToolTip(("次の指摘へ  F8　" + "、".join(map(str, warnings))) if warnings else "指摘なし")
-        self.rail.set_faces([
-            dict(n=n, raw=n in self._available["raw"], png=n in self._available["png"],
-                 flags={"warning": "指摘あり・照合画面で理由を確認"} if n in warnings else {}, state="pending")
-            for n in range(1, BATCH + 1)])
+        first = "、".join(map(str, warnings[:12])) + ("…" if len(warnings) > 12 else "")
+        self.warning.setToolTip(("次の指摘へ  F8　" + first) if warnings else "指摘なし")
+        self.rail.set_progress(size, self._available["raw"], self._available["png"], set(warnings))
         self._navigate()
         self._tick()
 
@@ -387,7 +396,7 @@ class ProgressPage(QWidget):
             if self.canvas.messages.get(key) != message:
                 self._display(n, kind, None, message)
         for n in self.rail.visible_faces():
-            if n in self._thumbs:
+            if self.rail.has_image(n):
                 continue
             kind = "png" if n in self._available["png"] else "raw"
             if (kind == "raw" and self.timer.isActive()) or n not in self._available[kind]:
@@ -415,8 +424,6 @@ class ProgressPage(QWidget):
                 self._failed.add(key)
             if kind == "png" or n not in self._available["png"]:
                 self.rail.set_image(n, thumb)
-                if kind == "png" or not self.timer.isActive():
-                    self._thumbs.add(n)
             if key in self._wanted() and (image is not None or task.error):
                 self._display(n, kind, image, "画像を照合できません")
         self._task = None
@@ -443,6 +450,7 @@ class ProgressPage(QWidget):
         self.queue.setText(f"未確定　原画 {max(0, state['received'] - state['raw'])} 面　"
                            f"補正 {max(0, state['received'] - state['png'])} 面　"
                            f"処理待ち {state['pending_bytes'] / 1048576:,.1f} MiB{stale}")
+        self.queue.setToolTip(self.queue.text())
 
     def _stop(self):
         if self.stopping or self.mode == "live" or not self.timer.isActive():
@@ -466,12 +474,20 @@ class ProgressPage(QWidget):
         self.review.setVisible(bool(self.run_id))
         self._navigate()
         received, raw, png = (self.state[k] for k in ("received", "raw", "png"))
+        total = self.state["total_faces"]
+        valid = (total and total <= MAX_FACES and not total % 2
+                 and target_faces(self.state["sheets"]) in (None, total))
         self.queue.setText("最終通知時　" + self.queue.text())
+        if not received:
+            self.rail.empty.setText("受信した面がありません")
+            self.canvas.begin_face(1, "原画未確定", "補正画像未確定")
         if error:
             phase, hint = "処理結果不明", error
-        elif min(received, raw) < BATCH:
+        elif not valid:
+            phase, hint = "保留・面数未確定", "受信面数と終了記録を確認してください。"
+        elif received != total or raw != total:
             phase, hint = "保留・原画未確定", "原画がそろっていません。未確定面と終了記録を確認してください。"
-        elif png < BATCH:
+        elif png != total:
             phase, hint = "保留・補正未確定", "原画と終了記録を照合し、再補正できるか確認してください。"
         else:
             phase, hint = "処理終了・未照合", "画像と記録を照合してから、各面を確認してください。"
@@ -480,6 +496,7 @@ class ProgressPage(QWidget):
         if self.mode == "live":
             hint += " 再給紙せず、排紙と機器の終了を確認してください。"
         self.phase.setText(phase)
-        set_kind(self.phase, "danger" if error else "warning" if min(received, raw, png) < BATCH else "badge")
+        complete = valid and received == raw == png == total
+        set_kind(self.phase, "danger" if error else "badge" if complete else "warning")
         self.hint.setText(hint)
         self.hint.setToolTip(hint)
