@@ -3,7 +3,7 @@ from html import escape
 import json
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QHBoxLayout, QTableWidget,
+from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QHBoxLayout, QSizePolicy, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import storage
@@ -14,6 +14,7 @@ from gui_theme import button, card, icon, label, set_kind
 _PAGE_SIZE = 8
 _ID_KEYS = ("project", "box", "book", "bundle")
 HISTORY_WARNING = "照合できない記録があります。再取込前に保存先と原稿を確認してください。"
+NO_MATCH = "同じ束の記録なし"
 
 
 def _runs():
@@ -59,6 +60,8 @@ def _fields(folder):
 def _summary(folder):
     run = _metadata(folder, "run.json")
     if run.get("directory") != folder.name:
+        if not run and not _metadata(folder, "start.json"):
+            return "開始記録なし"
         return "集計なし・要確認"
     if run.get("source_closed_ok") is not True:
         return "終了不明"
@@ -76,22 +79,33 @@ def _date(folder):
     return f"{day[:4]}/{day[4:6]}/{day[6:]}  {time[:2]}:{time[2:4]}:{time[4:]}"
 
 
-def duplicate(fields):
-    """Match the most recent acquisition independently of the current operator."""
+def duplicate(fields, *, skip_run=None):
+    """Find the latest acquisition, excluding only the caller's own reservation."""
     unknown = 0
+    reservations = []
     runs, rejected = _runs()
     for folder in runs:
-        if folder.name.startswith("replay_"):
+        if folder.name == skip_run or folder.name.startswith("replay_"):
             continue
         previous = _fields(folder)
         if not previous:
             unknown += 1
         elif all(previous[k].casefold() == fields[k].casefold() for k in _ID_KEYS):
-            text = f"同じ束　{_date(folder)}　{_summary(folder)}（未照合）"
+            summary = _summary(folder)
+            if summary == "開始記録なし":
+                reservations.append(folder)
+                continue
+            text = f"同じ束　{_date(folder)}　{summary}（未照合）"
+            if reservations:
+                text += f"\nこの後に開始記録のない予約が {len(reservations)} 件あります。"
             return folder.name, text + ("\n" + HISTORY_WARNING if rejected else "")
+    if reservations:
+        latest = reservations[0]
+        text = f"同じ束　{_date(latest)}　開始記録なし（{len(reservations)}件）"
+        return latest.name, text + ("\n" + HISTORY_WARNING if rejected else "")
     if rejected:
         return "", HISTORY_WARNING
-    return "", ("同じ束の記録なし" if not unknown else f"一致なし・識別情報のない記録が {unknown} 件あります")
+    return "", (NO_MATCH if not unknown else f"一致なし・識別情報のない記録が {unknown} 件あります")
 
 
 def history_page(index, *, include_warning=False):
@@ -118,12 +132,21 @@ class HistoryPage(QWidget):
         self.index = 0
         self.ids = []
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 20, 30, 22)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 8, 18, 10)
+        layout.setSpacing(7)
+        self.setStyleSheet("""
+            #historyPage QFrame[kind="card"] { border: 1px solid #D8DFE8; border-radius: 7px; }
+            #historyPage QTableWidget::item { padding-left: 4px; border-bottom: 1px solid #E8ECF2; }
+            #historyPage QTableWidget::item:selected { background: #E5EFFF; color: #134BC6; }
+            #historyPage QHeaderView::section { border-bottom: 1px solid #D8DFE8; color: #526175; }
+        """)
         head = QHBoxLayout()
-        head.addWidget(label("実行履歴", "title"))
+        head.addWidget(label("実行履歴", "heading"))
+        self.count = label("", "muted")
+        head.addSpacing(8)
+        head.addWidget(self.count)
         head.addStretch()
-        self.refresh = button("更新")
+        self.refresh = button("更新", "ghost")
         self.refresh.setObjectName("historyRefresh")
         self.refresh.setIcon(icon("refresh"))
         self.refresh.clicked.connect(lambda: self.load(0))
@@ -131,24 +154,29 @@ class HistoryPage(QWidget):
         layout.addLayout(head)
         body = card()
         inside = QVBoxLayout(body)
-        inside.setContentsMargins(20, 18, 20, 18)
-        inside.setSpacing(12)
+        inside.setContentsMargins(12, 10, 12, 10)
+        inside.setSpacing(10)
         self.notice = label("保存時の集計を表示しています。実行を開くと、画像と記録を照合します。", "muted")
         self.notice.setWordWrap(True)
         inside.addWidget(self.notice)
         self.table = QTableWidget(0, 6)
         self.table.setObjectName("historyTable")
+        # Keep the action row on screen at compact heights. Additional runs
+        # scroll inside the list, leaving the open and page buttons accessible.
+        self.table.setMinimumHeight(126)
+        self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setHorizontalHeaderLabels(["実行日時  ▾", "種類", "案件コード", "箱 / 冊子 / 束", "担当", "保存時の記録（未照合）"])
+        self.table.setHorizontalHeaderLabels(["実行日時  ↓", "種類", "案件コード", "箱 / 冊子 / 束", "担当", "保存時の記録（未照合）"])
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(46)
+        self.table.verticalHeader().setDefaultSectionSize(43)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setShowGrid(False)
         header = self.table.horizontalHeader()
-        header.setMinimumSectionSize(78)
+        header.setMinimumSectionSize(72)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for i, width in enumerate((184, 80, 150, 160, 112, 186)):
+        for i, width in enumerate((176, 76, 150, 160, 112, 170)):
             self.table.setColumnWidth(i, width)
             if i in (2, 3, 4):
                 header.setSectionResizeMode(i, QHeaderView.ResizeMode.Stretch)
@@ -156,18 +184,20 @@ class HistoryPage(QWidget):
         self.table.itemSelectionChanged.connect(self._selected)
         inside.addWidget(self.table, 1)
         controls = QHBoxLayout()
-        self.count = label("", "muted")
-        controls.addWidget(self.count)
         self.previous = button("前へ")
+        self.previous.setIcon(icon("left"))
         self.previous.setObjectName("historyPrevious")
         self.previous.clicked.connect(lambda: self.load(self.index - 1))
         self.next = button("次へ")
+        self.next.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.next.setIcon(icon("right"))
         self.next.setObjectName("historyNext")
         self.next.clicked.connect(lambda: self.load(self.index + 1))
         controls.addWidget(self.previous)
         controls.addWidget(self.next)
         controls.addStretch()
         self.open = button("画像と記録を確認", "primary")
+        self.open.setEnabled(False)
         self.open.setObjectName("historyOpen")
         self.open.setIcon(icon("eye", "white"))
         self.open.clicked.connect(self._open)

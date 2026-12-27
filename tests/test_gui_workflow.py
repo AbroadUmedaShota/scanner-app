@@ -150,7 +150,7 @@ class WorkflowTests(_OfflineQt):
         # An assertion timeout must not release the sandbox during a real fsync.
         # Pump Qt through the stop acknowledgement, including queued review writes.
         while (window.job or window.prepare.task or window.history.task
-               or window.review.has_pending_work()):
+               or window.progress.has_pending_work() or window.review.has_pending_work()):
             self.app.processEvents()
             time.sleep(.008)
         # A bounded batch operation can report a timeout before its writer exits.
@@ -274,18 +274,18 @@ class WorkflowTests(_OfflineQt):
         self.assertEqual([n for n, thumb in review.thumbs.items() if thumb.isEnabled()], [7, 18, 33])
         review.next_issue.click()
         self.assertEqual(review.jump.value(), 18)
-        self.wait_for(review.save.isEnabled)
+        self.wait_for(review.approve.isEnabled)
         review.canvas.modes["both"].click()
-        zoom = next(b for b in review.canvas.findChildren(QPushButton) if b.text() == "100%")
-        zoom.click()
+        review.canvas.native_button.click()
+        self.assertEqual(set(review.canvas.visible_images()), {(18, "png"), (18, "raw")})
         for key in ("raw", "png"):
-            view = review.canvas.views[key]
-            self.assertTrue(view.isVisible() and view.scene().items())
-            self.assertAlmostEqual(view.transform().m11() * view.devicePixelRatioF(), 1)
+            self.assertAlmostEqual(review.canvas.pixel_scale(key), 1)
 
+        review.hold.click()
+        self.assertIs(self.app.activeModalWidget(), review.dialog)
         self.assertTrue(all(w.isVisible() for w in (review.operator, review.decision, review.reason, review.save)))
         review.operator.setText("REVIEW-B")
-        review.decision.setCurrentIndex(review.decision.findData("hold"))
+        self.assertEqual(review.decision.currentData(), "hold")
         self.assertFalse(review.save.isEnabled())
         review.reason.setText("   ")
         self.assertFalse(review.save.isEnabled())
@@ -306,11 +306,14 @@ class WorkflowTests(_OfflineQt):
         self.wait_for(review.body.isEnabled)
         self.assertEqual(review.run_label.text(), run)
         self.assertEqual(review.jump.value(), 18)
+        review.form_switch.click()
+        self.assertIs(self.app.activeModalWidget(), review.dialog)
         self.assertTrue(review.previous.isVisible())
         self.assertIn("REVIEW-B", review.previous.text())
         self.assertEqual(review.reason.text(), "傾きを再確認")
         self.assertEqual(review.state.text(), "保留")
         self.assertEqual(review.handoff.text(), "受渡し不可")
+        review.dialog.reject()
         self.jobs.assert_called_once()
 
     def test_stop_waits_for_saving_and_incomplete_originals_block_replay(self):
@@ -347,7 +350,11 @@ class WorkflowTests(_OfflineQt):
         self.start_demo("missing_png")
         self.open_result()
         original = self.progress.run_id
+        self.review.stats.click()
+        self.assertIs(self.app.activeModalWidget(), self.review.info)
+        self.assertTrue(self.review.summary.isVisible())
         self.assertIn("原画 40　補正 39", self.review.summary.text())
+        self.review.info.reject()
         self.assertTrue(self.review.replay.isVisible())
         self.assertTrue(self.review.replay.isEnabled())
         for accept in (False, True):

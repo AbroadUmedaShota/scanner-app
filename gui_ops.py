@@ -13,6 +13,7 @@ import uuid
 
 import fast_batch
 import gui_records
+from channel import BATCH
 from gui_demo import DemoSource, SCENARIOS
 from gui_scope import check_practice_root, guard_run, overlap, practice_root
 import storage
@@ -101,6 +102,31 @@ def _existing(claim, job):
     return name
 
 
+def _progress_event(event, run):
+    """Copy only bounded progress facts. Counts alone never identify a face."""
+    if (not isinstance(event, dict) or event.get('run') != run
+            or event.get('phase') not in ('receiving', 'saving', 'verifying')
+            or not all(type(event.get(k)) is int and event[k] >= 0
+                       for k in ('received', 'raw', 'png', 'pending_bytes'))
+            or not max(event['raw'], event['png']) <= event['received'] <= BATCH
+            or not isinstance(event.get('warnings'), list)
+            or not all(type(n) is int and 1 <= n <= BATCH for n in event['warnings'])):
+        return None
+    row = {k: event[k] for k in ('run', 'phase', 'received', 'raw', 'png',
+                                'pending_bytes', 'warnings')}
+    for kind in ('raw', 'png'):
+        key = kind + '_faces'
+        if key not in event:
+            continue
+        numbers = event[key]
+        if (not isinstance(numbers, list) or len(numbers) != event[kind]
+                or not all(type(n) is int and 1 <= n <= row['received'] for n in numbers)
+                or numbers != sorted(set(numbers))):
+            return None
+        row[key] = numbers
+    return row
+
+
 def _launch(dest, emit):
     """Only after explicit confirmation. Keep the existing checks and mutex in the launcher."""
     ps = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
@@ -113,15 +139,9 @@ def _launch(dest, emit):
         for line in child.stdout:
             # The launcher also writes fixed notices. Never forward arbitrary text.
             try:
-                event = json.loads(line)
-                if (isinstance(event, dict) and event.get('run') == dest.name
-                        and event.get('phase') in ('receiving', 'saving', 'verifying')
-                        and all(type(event[k]) is int and event[k] >= 0
-                                for k in ('received', 'raw', 'png', 'pending_bytes'))
-                        and isinstance(event['warnings'], list)
-                        and all(type(n) is int and 1 <= n <= 40 for n in event['warnings'])):
-                    emit({k: event[k] for k in ('run', 'phase', 'received', 'raw', 'png',
-                                               'pending_bytes', 'warnings')})
+                event = _progress_event(json.loads(line), dest.name)
+                if event is not None:
+                    emit(event)
             except (KeyError, ValueError):
                 continue
         if child.wait() != 0:
@@ -141,14 +161,24 @@ def _launch(dest, emit):
         raise RuntimeError('実機終了と保存記録を確認できません。再給紙しないでください。') from None
 
 
+class BundleChanged(RuntimeError):
+    """The operator has not seen the current destination or duplicate record."""
+
+
+def _bundle_snapshot(path, fields, skip_run):
+    # CLI-only practice jobs need no Qt dependencies.
+    from gui_history import duplicate
+    return str(path), duplicate(fields, skip_run=skip_run)
+
+
 def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=None,
-            request_id, confirm_live=False, pace_demo=False):
+            request_id, confirm_live=False, pace_demo=False, expected_bundle=None):
     """Execute once per local request ID. Returns a run name, never a completion verdict."""
     if (mode not in MODES or scenario not in SCENARIOS or mode != 'demo' and scenario != 'normal'
             or not isinstance(request_id, str)
             or not re.fullmatch(r'[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}', request_id)
             or (mode == 'replay') != (recording is not None)
-            or mode == 'live' and confirm_live is not True):
+            or mode == 'live' and (confirm_live is not True or expected_bundle is None)):
         raise ValueError('開始条件を確認してください。')
     path = _location(mode)
     synthetic = path == practice_root()
@@ -182,6 +212,18 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
     plan = preflight(mode)
     if not plan['ok']:
         raise storage.SpaceError(plan['reason'])
+
+    def check_bundle(skip_run=None):
+        if expected_bundle is None:
+            return
+        try:
+            current = _bundle_snapshot(_location(mode), identity, skip_run)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise BundleChanged('Cannot recheck the bundle') from None
+        if current != expected_bundle or current[0] != str(path):
+            raise BundleChanged('Destination or bundle history changed')
+
+    check_bundle()
     if cancel.is_set():
         raise RuntimeError('開始前に取り消しました。')
     storage.root()
@@ -204,6 +246,9 @@ def run_job(mode, fields, on_progress, cancel, *, scenario='normal', recording=N
         storage._commit(claim / 'run', folder.name.encode('ascii'))
         emit(dict(run=folder.name, phase='preparing', received=0, raw=0, png=0,
                   pending_bytes=0, warnings=[]))
+        # Two windows may both have observed an empty history. Publish our
+        # reservation first, then reject a competing one before launching.
+        check_bundle(folder.name)
         return folder
 
     if mode == 'live':

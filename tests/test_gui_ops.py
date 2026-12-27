@@ -148,6 +148,12 @@ class GuiOpsTests(unittest.TestCase):
         self.assertEqual((len(status['raw']), len(status['png'])), (40, 39))
         self.assertTrue(status['replay_allowed'])
         self.assertEqual(self.events[-1]['warnings'], [15])
+        self.assertEqual(self.events[-1]['raw_faces'], list(range(1, 41)))
+        self.assertEqual(self.events[-1]['png_faces'], [i for i in range(1, 41) if i != 15])
+        for row in self.events[1:]:
+            self.assertEqual(row['raw'], len(row['raw_faces']))
+            self.assertEqual(row['png'], len(row['png_faces']))
+            self.assertNotIn(15, row['png_faces'])
         replay = self.cli('replay', name)
         self.assertTrue(replay['complete'] and replay['synthetic'])
         self.assertTrue(replay['run'].startswith('replay_'))
@@ -317,6 +323,77 @@ class GuiOpsTests(unittest.TestCase):
             self.assertEqual(duplicate(self.fields)[0], '')
         self.assertEqual(_snapshot(self.practice), before)
 
+    def test_preview_transport_rejects_invalid_numbers_and_unexpected_fields(self):
+        row = dict(run='recording', phase='saving', received=3, raw=3, png=2,
+                   raw_faces=[1, 2, 3], png_faces=[1, 3], warnings=[2], pending_bytes=8)
+        self.assertEqual(gui_ops._progress_event(dict(row, memo='discard'), 'recording'), row)
+        self.assertIsNone(gui_ops._progress_event(row, 'other'))
+        for bad in ([0, 3], [1, 4], [3, 1], [True, 3], [1, 1], [1], [1, {}], '13'):
+            self.assertIsNone(gui_ops._progress_event(dict(row, png_faces=bad), 'recording'))
+        self.assertIsNone(gui_ops._progress_event(dict(row, received=2), 'recording'))
+        self.assertIsNone(gui_ops._progress_event(dict(row, received=41), 'recording'))
+
+    def test_mixed_practice_replays_both_orientations_and_binds_the_review(self):
+        gui_ops.use_demo_storage()
+        name = self.demo('mixed')
+        source = self.practice / name
+        status = gui_records.review_status(name)
+        self.assertTrue(status['complete'] and status['synthetic'])
+        self.assertFalse(status['handoff_allowed'] or status['has_cursor'])
+        self.assertEqual(status['flagged'], [7, 18, 33])
+        original = verify_fast.load(source, 'run.json')['faces']
+        self.assertEqual(sum(w > h for w, h in (r['target_px'] for r in original)), 18)
+        self.assertEqual(original[6]['target_px'], [1440, 960])
+        self.assertEqual(original[17]['target_px'], [960, 1440])
+        gui_records.remember_face(name, 1)
+        status = gui_records.review_status(name)
+        self.assertTrue(status['has_cursor'])
+        self.assertEqual(status['last_face'], 1)
+        changed = gui_records.record_decision(name, 7, 'hold', 'operator', 'tilt', snapshot=status)
+        self.assertFalse(changed['has_cursor'])
+        self.assertFalse(gui_records.review_status(name)['has_cursor'])
+        before = _snapshot(source)
+        replay = self.cli('replay', name)
+        self.assertTrue(replay['complete'] and replay['synthetic'])
+        result = verify_fast.load(self.practice / replay['run'], 'run.json')['faces']
+        self.assertEqual([r['png_sha256'] for r in original], [r['png_sha256'] for r in result])
+        self.assertEqual(_snapshot(source), before)
+
+    @unittest.skipUnless(find_spec('PySide6'), 'Bundle review requires the desktop dependencies')
+    def test_changed_bundle_blocks_before_reservation_and_before_launch(self):
+        from gui_history import duplicate
+        snapshot = str(self.records), duplicate(self.fields)
+
+        def run(expected, emit):
+            return gui_ops.run_job('live', self.fields, emit, self.cancel, request_id=uuid.uuid4().hex,
+                                   confirm_live=True, expected_bundle=expected)
+
+        with self.assertRaises(ValueError):
+            run(None, self.events.append)
+        with self.assertRaises(gui_ops.BundleChanged):
+            run((str(self.practice), snapshot[1]), self.events.append)
+        self.assertFalse(self.events)
+        self.assertFalse(self.records.exists())
+
+        def competing_reservation(event):
+            self.events.append(event)
+            other = dict(self.fields, operator='another')
+            folder = storage.create_run('ScanTwenty')
+            storage.atomic_json(folder / 'start.json', dict(mode='ScanTwenty',
+                                run=folder.name, profile_before=_PHYSICAL))
+            storage.atomic_json(folder / 'job.json', dict(run=folder.name, mode='live',
+                                fields=other, synthetic=False, recording=None))
+
+        with patch.object(gui_ops, '_launch', side_effect=AssertionError('no feed')) as launch:
+            with self.assertRaises(gui_ops.BundleChanged):
+                run(snapshot, competing_reservation)
+            self.assertEqual(len(self.events), 1)
+            self.assertTrue(duplicate(self.fields, skip_run=self.events[0]['run'])[0])
+            with self.assertRaises(gui_ops.BundleChanged):
+                run(snapshot, self.events.append)
+            self.assertEqual(len(self.events), 1)
+            launch.assert_not_called()
+
     def test_full_progress_does_not_mask_unconfirmed_launcher_exit(self):
         # Intercept the launch itself. No script, process or acquisition is started.
         for case in ('nonzero', 'missing summary', 'closure unknown', 'pending unknown'):
@@ -342,10 +419,12 @@ class GuiOpsTests(unittest.TestCase):
                 running.wait.return_value = 2 if case == 'nonzero' else 0
                 return child
 
-            with self.subTest(case=case), patch.object(subprocess, 'Popen', side_effect=fake_child):
+            snapshot = str(self.records), ('', 'checked')
+            with (self.subTest(case=case), patch.object(subprocess, 'Popen', side_effect=fake_child),
+                  patch.object(gui_ops, '_bundle_snapshot', return_value=snapshot)):
                 with self.assertRaises(RuntimeError):
                     gui_ops.run_job('live', self.fields, self.events.append, self.cancel,
-                                    request_id=uuid.uuid4().hex, confirm_live=True)
+                                    request_id=uuid.uuid4().hex, confirm_live=True, expected_bundle=snapshot)
                 first, last = self.events
                 self.assertEqual(first['run'], last['run'])
                 self.assertEqual((first['phase'], last['raw'], last['png']), ('preparing', 40, 40))

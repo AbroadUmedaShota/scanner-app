@@ -59,15 +59,20 @@ def profiles():
             for p in ('FJIC4000.xml', 'fjictwinGui.ini')}
 
 
-def _counts(dest, batch):
-    faces = tuple(batch['faces'])
-    raw = sum('raw_saved' in r for r in faces)
-    png = sum('png_saved' in r for r in faces)
-    return dict(run=dest.name, mode=batch['mode'], state='saving',
-                received=len(faces), raw=raw, png=png,
-                pending_raw=len(faces)-raw, pending_png=len(faces)-png,
-                pending_bytes=sum(r['bmp_bytes'] for r in faces
-                                  if 'raw_saved' not in r or 'png_saved' not in r))
+def _counts(dest, batch, *, preview=False):
+    # Observe each receipt flag once. The two writers can progress independently
+    # and a failed correction may leave a hole anywhere in the sequence.
+    faces = [(r['n'], r['bmp_bytes'], 'raw_saved' in r, 'png_saved' in r)
+             for r in tuple(batch['faces'])]
+    raw = [n for n, _, saved, _ in faces if saved]
+    png = [n for n, _, _, saved in faces if saved]
+    counts = dict(run=dest.name, mode=batch['mode'], state='saving',
+                  received=len(faces), raw=len(raw), png=len(png),
+                  pending_raw=len(faces)-len(raw), pending_png=len(faces)-len(png),
+                  pending_bytes=sum(size for _, size, a, b in faces if not (a and b)))
+    if preview:
+        counts.update(raw_faces=raw, png_faces=png)
+    return counts
 
 
 def progress(dest, batch):
@@ -208,7 +213,7 @@ def run(mode, recording=None, *, source=None, resume_from=None, reserve=None,
             if on_progress is None:
                 progress(dest, batch)
                 return
-            snapshot = _counts(dest, batch)
+            snapshot = _counts(dest, batch, preview=True)
             if phase is None:
                 phase = 'saving' if received_done.is_set() or len(faces) == BATCH else 'receiving'
                 if not live and cancel is not None and cancel.is_set():

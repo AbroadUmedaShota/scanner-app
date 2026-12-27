@@ -100,7 +100,7 @@ def _history_files(directory):
     return sorted(files)
 
 
-def remember_face(run_id, face):
+def remember_face(run_id, face, expected_revision=None):
     """Only the navigation cursor is replaceable. Decisions are append-only."""
     _face_number(face)
     directory = _journal(run_folder(run_id), create=True)
@@ -108,21 +108,25 @@ def remember_face(run_id, face):
     temp = directory / (uuid4().hex + ".cursor")
     # A later decision supersedes the cursor without a second write at save time.
     revision = len(_history_files(directory))
+    if expected_revision is not None and revision != expected_revision:
+        raise ValueError("Review changed before saving position")
     storage._commit(temp, storage._json(dict(run=run_id, n=face, revision=revision)))
     try:
         if cursor.exists():
             storage._regular(cursor)
+        if revision != len(_history_files(directory)):
+            raise ValueError("Review changed while saving position")
         temp.replace(cursor)
     finally:
         temp.unlink(missing_ok=True)
-    return True
+    return revision == len(_history_files(directory))
 
 
 def _read_history(folder, manifest):
     directory = _journal(folder)
     decisions, last, revision = {}, 1, 0
     if not directory:
-        return decisions, last, revision
+        return decisions, last, revision, False
     files = _history_files(directory)
     for path in files:
         revision += 1
@@ -136,11 +140,13 @@ def _read_history(folder, manifest):
         last = entry["n"]
         decisions[last] = {k: entry[k] for k in ("state", "operator", "reason", "at")}
     cursor = _optional(directory / "cursor.json")
-    if cursor.get("run") == folder.name and cursor.get("revision") == revision:
+    has_cursor = (cursor.get("run") == folder.name and type(cursor.get("revision")) is int
+                  and cursor["revision"] == revision)
+    if has_cursor:
         last = _face_number(cursor["n"])
     if files != _history_files(directory):
         raise _PendingDecision("Review history changed during inspection")
-    return decisions, last, revision
+    return decisions, last, revision, has_cursor
 
 
 def read_image(run_id, n, kind, expected=None):
@@ -221,7 +227,13 @@ def _warnings(run, status):
             flags["feed"] = "重送疑い"
         if ("pair dimensions", n if n % 2 else n - 1) in issues:
             flags["crop"] = "表裏の寸法差"
-        result.append(dict(n=n, raw=raw, png=png, flags=flags, state="pending", operator="", reason="", at=""))
+        # Bind any subsequent preview to this inspection. A partial run without
+        # a manifest can still display an independently verified receipt.
+        fields = ("n", "id", "bmp_bytes", "bmp_sha256", "raw_bytes", "raw_sha256",
+                  "raw_saved", "png_bytes", "png_sha256", "png_saved")
+        expected = {k: face[k] for k in fields if k in face} if face else None
+        result.append(dict(n=n, raw=raw, png=png, flags=flags, state="pending",
+                           operator="", reason="", at="", expected=expected))
     if sides.get("review_required") and not any(f["flags"] for f in result):
         for face in result:
             face["flags"]["unknown"] = "指摘箇所の特定不能"
@@ -244,7 +256,7 @@ def _summarize(status):
     return status
 
 
-def review_status(run_id):
+def review_status(run_id, *, on_verified=None):
     folder = run_folder(run_id)
     run = _optional(folder / "run.json")
     job = _optional(folder / "job.json")
@@ -255,7 +267,9 @@ def review_status(run_id):
         storage._regular(folder / "side-check.html")
     except FileNotFoundError:
         pass
-    status = verify_fast.status(folder)
+    status = verify_fast.status(folder, on_verified=on_verified)
+    if (run != _optional(folder / "run.json") or job != _optional(folder / "job.json")):
+        raise ValueError("Run changed during review")
     source = run.get("source", {})
     closed = (run.get("source_closed_ok") is True and source.get("closed") is True
               and type(source.get("pending")) is int and source["pending"] == 0)
@@ -266,30 +280,32 @@ def review_status(run_id):
     faces = _warnings(run, status)
     unfinished_review = False
     try:
-        decisions, last, revision = _read_history(folder, manifest)
+        decisions, last, revision, has_cursor = _read_history(folder, manifest)
         for n, decision in decisions.items():
             faces[n - 1].update(decision)
         records_ok = True
     except (KeyError, OSError, ValueError, TypeError) as exc:
         # Do not let an unreadable review journal hide the saved images.
         unfinished_review = isinstance(exc, _PendingDecision)
-        decisions, last, revision, records_ok = {}, 1, 0, False
+        decisions, last, revision, records_ok, has_cursor = {}, 1, 0, False, False
     status.update(run=run_id, closed=closed, records_ok=records_ok, can_record=bool(run) and records_ok,
                   faces=faces, revision=revision, history=_digest(decisions), unfinished_review=unfinished_review,
                   synthetic=not live or job.get("synthetic") is True, last_face=last, manifest=manifest,
+                  has_cursor=has_cursor,
                   fields={k: v for k, v in job.get("fields", {}).items()
                           if k in ("project", "box", "book", "bundle", "operator") and isinstance(v, str)})
     return _summarize(status)
 
 
-def record_decision(run_id, face, state, operator, reason="", expected_revision=None, *, snapshot=None):
+def record_decision(run_id, face, state, operator, reason="", expected_revision=None, *,
+                    snapshot=None, on_verified=None):
     operator, reason = operator.strip(), reason.strip()
     _check_decision(face, state, operator, reason)
     folder = run_folder(run_id)
     run = _read_json(folder / "run.json", 4 * 1024**2)
     manifest = _digest(run)
     if snapshot is not None:
-        decisions, _, revision = _read_history(folder, manifest)
+        decisions, _, revision, _ = _read_history(folder, manifest)
         if (snapshot["run"] != run_id or snapshot["manifest"] != manifest
                 or snapshot["revision"] != revision or snapshot["history"] != _digest(decisions)):
             raise ValueError("Stale review")
@@ -297,7 +313,7 @@ def record_decision(run_id, face, state, operator, reason="", expected_revision=
     # derive handoff eligibility from the cached inspection, even on edits.
     if (snapshot is None or state == "confirmed"
             and sum(d["state"] == "confirmed" for d in decisions.values()) >= BATCH - 1):
-        status = review_status(run_id)
+        status = review_status(run_id, on_verified=on_verified)
     else:
         status = deepcopy(snapshot)
     if (not status["can_record"] or status["manifest"] != manifest
@@ -323,10 +339,10 @@ def record_decision(run_id, face, state, operator, reason="", expected_revision=
     storage._commit(destination, storage._json(entry))
     row.update(decision)
     current = {row["n"]: {k: row[k] for k in decision} for row in status["faces"] if row["at"]}
-    status.update(revision=revision, last_face=face, history=_digest(current))
+    status.update(revision=revision, last_face=face, history=_digest(current), has_cursor=False)
     _summarize(status)
     if status["review_complete"]:
-        persisted, _, version = _read_history(folder, manifest)
+        persisted, _, version, _ = _read_history(folder, manifest)
         if version != revision or current != persisted:
             raise ValueError("Review revision changed")
     return status

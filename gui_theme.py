@@ -5,12 +5,25 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPainter, QPalette, QColor, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QFrame, QLabel, QPushButton
+from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QPushButton, QStyle, QStyleOptionComboBox
 
-BLUE = "#1559CC"
+BLUE = "#154FDD"
 MUTED = "#52647B"
 
 _PATHS = {
+    "scan": "M3 10 5 3h14l2 7M4 9h16M3 12h18l1 3v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5zM6 17h12M2 9h2m16 0h2",
+    "device": "M5 11V4h14v7M5 9h14l3 6v5H2v-5l3-6M2 15h20M6 18h1",
+    "down": "m6 9 6 6 6-6",
+    "left": "m15 5-7 7 7 7",
+    "right": "m9 5 7 7-7 7",
+    "arrow": "M3 12h17m-7-7 7 7-7 7",
+    "tune": ("M2 6h11m5 0h4M2 12h4m5 0h11M2 18h11m5 0h4M18 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z"
+             "M11 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM18 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z"),
+    "panel": "M4 3h16q1 0 1 1v16q0 1-1 1H4q-1 0-1-1V4q0-1 1-1M9 3v18M5.5 7H6m-.5 4H6",
+    "warn": "M10.7 3.8a1.5 1.5 0 0 1 2.6 0l9 16A1.5 1.5 0 0 1 21 22H3a1.5 1.5 0 0 1-1.3-2.2zM12 9v5m0 3.5v.2",
+    "pause": "M8 5v14M16 5v14",
+    "undo": "M4 5v7h7M4 12c4-4 6-5 10-4 4.5 1 6.5 5 6 10",
+    "info": "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v6m0-10v.2",
     "scanner": "M5 10 3 14v5a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-5l-2-4M3 14h18M7 17h1M7 10V3h10v7M10 6h4M10 9h4",
     "new": "M12 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6h-2M14 3v6h6M12 11v6M9 14h6",
     "history": "M3 5v5h5M3 10a9 9 0 1 1 2 8M12 7v5l4 2",
@@ -25,9 +38,13 @@ _PATHS = {
 
 
 def icon(name, color=BLUE, size=18):
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-           f'<path d="{_PATHS[name]}" fill="none" stroke="{color}" stroke-width="1.9" '
-           'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    if name == "good":
+        art = (f'<circle cx="12" cy="12" r="11" fill="{color}"/>'
+               '<path d="m6.7 12.4 3.6 3.7 7.3-8" fill="none" stroke="white" stroke-width="2.1"/>')
+    else:
+        art = f'<path d="{_PATHS[name]}" fill="none" stroke="{color}" stroke-width="1.75"/>'
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+           f'stroke-linecap="round" stroke-linejoin="round">{art}</svg>')
     pixmap = QPixmap(size * 2, size * 2)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
@@ -35,6 +52,25 @@ def icon(name, color=BLUE, size=18):
     painter.end()
     pixmap.setDevicePixelRatio(2)
     return QIcon(pixmap)
+
+
+class ComboBox(QComboBox):
+    """Keep Qt's native controls and restore the arrow omitted by the flat drop-down style."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._arrow = icon("down", MUTED, 17)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        arrow = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
+                                            QStyle.SubControl.SC_ComboBoxArrow, self)
+        mode = QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
+        painter = QPainter(self)
+        self._arrow.paint(painter, arrow, Qt.AlignmentFlag.AlignCenter, mode)
+        painter.end()
 
 
 def set_kind(widget, kind):
@@ -83,13 +119,21 @@ def apply_theme(app):
     font.setFamilies(["Yu Gothic UI", "Meiryo UI", "Segoe UI"])
     font.setPixelSize(14)
     app.setFont(font)
-    app.setWindowIcon(icon("scanner", size=32))
+    app.setWindowIcon(icon("scan", size=32))
     app.setStyleSheet("""
     QWidget { color: #172D4C; }
     QMainWindow, QDialog, QStackedWidget, QScrollArea { background: #F3F6FA; }
     QScrollArea { border: none; }
     QFrame[kind="card"] { border: 1px solid #DCE3EC; border-radius: 11px; background: white; }
-    QFrame#topBar { background: white; border-bottom: 1px solid #DCE3EC; }
+    QFrame#topBar { background: white; border-bottom: 1px solid #D8DFE8; }
+    #topBar QPushButton { font-size: 15px; }
+    #topBar QPushButton[kind="ghost"] { color: #152234; padding: 0 6px; }
+    #topBar QPushButton[kind="ghost"]:disabled { background: transparent; border: none; color: #526175; }
+    #topBar QPushButton#navHistory { font-size: 16px; }
+    #topBar QPushButton#navPrepare { padding: 0; }
+    #topBar QLabel#brand { font: bold 22px 'Segoe UI'; color: #101C2C; }
+    #topBar QLabel#deviceSpec { color: #152234; font-size: 15px; font-weight: 500; }
+    #topBar QLabel#modeBadge[kind="muted"] { font-size: 14px; color: #526175; }
     QFrame#divider { background: #E5EBF3; }
     QLabel { background: transparent; }
     QLabel[kind="title"] { font-size: 24px; font-weight: 700; color: #122A4D; }
@@ -113,6 +157,7 @@ def apply_theme(app):
     }
     QComboBox QAbstractItemView { background: white; selection-background-color: #E2EDFF;
         selection-color: #134EB4; padding: 3px; outline: none; }
+    QComboBox::drop-down { border: none; width: 19px; background: transparent; }
     QPushButton {
         border: 1px solid #CBDAEB; border-radius: 7px; background: white;
         color: #244266; font-weight: 600; padding: 7px 14px;
@@ -122,7 +167,7 @@ def apply_theme(app):
     QPushButton:pressed { background: #DCE9FF; }
     QPushButton[kind="ghost"] { border-color: transparent; background: transparent; color: #1559CC; }
     QPushButton[kind="ghost"]:hover, QPushButton[kind="ghost"]:focus { background: #EBF2FF; }
-    QPushButton[kind="primary"] { color: white; background: #1559CC; border-color: #1559CC; }
+    QPushButton[kind="primary"] { color: white; background: #154FDD; border-color: #154FDD; }
     QPushButton[kind="primary"]:hover { background: #0B49AE; }
     QPushButton[kind="primary"]:focus { border-color: #003077; }
     QPushButton[kind="primary"]:pressed { background: #103E8C; }
