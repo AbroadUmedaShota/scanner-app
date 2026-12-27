@@ -6,6 +6,7 @@
 !/archive_source.py
 !/bridge.ps1
 !/channel.py
+!/scan_plan.py
 !/correction.py
 !/fast_batch.py
 !/fast_twenty.ps1
@@ -19,3 +20,17 @@
 /tests/*
 !/tests/test_*.py
 !/storage.py
+!/requirements-gui.txt
+!/scanner_gui.py
+!/gui_ops.py
+!/gui_scope.py
+!/gui_demo.py
+!/gui_prepare.py
+!/gui_history.py
+!/gui_progress.py
+!/gui_tasks.py
+!/gui_theme.py
+!/gui_review.py
+!/gui_review_rail.py
+!/gui_records.py
+!/gui_canvas.py

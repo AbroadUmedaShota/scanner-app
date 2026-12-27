@@ -1,7 +1,9 @@
-"""Local result for a twenty-sheet scan. References the actual PNGs, without copying them."""
+"""Local duplex results. References the actual PNGs, without copying them."""
 from html import escape
 import storage
-from side_check import LABELS,ADVISORY,QUORUM
+from channel import key_for
+from scan_plan import plan_from, target_faces
+from side_check import LABELS,ADVISORY
 
 STYLE="""
 *{box-sizing:border-box}body{margin:0;background:#f2f6f6;color:#173442;font:15px/1.72 "Yu Gothic UI",Meiryo,sans-serif;font-variant-numeric:tabular-nums}
@@ -89,8 +91,11 @@ def render(dest,batch):
     else:headline='表裏逆転の警告はありません'
     note_text='　｜　'.join(notes)
     inventory=[]
-    for n in range(1,41):
-        key=f"{(n+1)//2:02}_"+('front' if n%2 else 'back')
+    sheets=plan_from(batch)
+    plan='すべて読み取り' if sheets is None else f'{sheets}枚指定'
+    total=batch.get('total_faces', target_faces(sheets)) or len(faces)
+    for n in range(1,total+1):
+        key=key_for(n-1)
         rec=faces.get(key,{})
         raw=(f'<a href="raw/{key}.bmp.zst">原画</a>' if 'raw_saved' in rec else '未確定')
         png=link(key,'補正画像') if rec else '未取得'
@@ -98,16 +103,23 @@ def render(dest,batch):
     storage_summary=('全ファイル照合済み' if batch['transfer_and_write_complete'] else
                      '原画照合済み・補正結果は未確定' if batch['raw_complete'] else
                      '保存または取得終了が未確認。排紙と保存記録を照合し、再給紙しないでください。')
+    quorum=check.get('quorum')
+    if check.get('simulated'):
+        criteria='デモ用の原稿を生成時の組み合わせで表示しています。'
+    elif quorum is None:
+        criteria='給紙終了を確認できていないため、束全体の多数決は保留しています。'
+    else:
+        criteria=f'同じ束の{quorum}枚以上で共通する紙の形と印刷番号の位置を、それぞれ基準にします。利用できる特徴が逆の組に警告を出します。特徴が足りないときは判定を保留します。'
     html=f"""<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>表裏の確認｜{headline}</title>
     <style>{STYLE}</style></head><body><main><header><b>fi-6400　｜　原稿の表裏チェック</b><span>{mode}　・　{timing}</span></header>
-    <h1>{headline}</h1><p>{len(rows)}組を判定しました。表裏逆転の疑いは{len(check['alerts'])}組です。</p>
+    <h1>{headline}</h1><p>{plan}　・　受信 {len(faces)}面　・　{len(rows)}組を判定しました。表裏逆転の疑いは{len(check['alerts'])}組です。</p>
     {f'<p class="pill hold">{note_text}</p>' if note_text else ''}
     {f'<p class="fine">図や表の長い水平線で傾きを補正した面　{face_numbers(drawings)}</p>' if drawings else ''}
     {''.join(highlights)}
     <section><h2>取得した順に確認</h2><p class="fine">表は先に受信した面、裏は次に受信した面です。輪郭の数値は上辺・下辺をそれぞれ水平にしたときの中央の左右差（px）です。負は左寄り、正は右寄りを表します。</p>
     <div class="wrap"><table><thead><tr><th>原稿</th><th>判定</th><th>印刷番号の位置</th><th>表の輪郭</th><th>裏の輪郭</th><th>画像</th></tr></thead>
     <tbody>{''.join(listing)}</tbody></table></div></section>
-    <section><h2>判定の読み方</h2><p>同じ束の{QUORUM}枚以上で共通する紙の形と印刷番号の位置を、それぞれ基準にします。利用できる特徴が逆の組に警告を出します。特徴が足りないときは判定を保留します。</p>
+    <section><h2>判定の読み方</h2><p>{criteria}</p>
     <p>本全体の向きや頁番号そのものは判定していません。全枚が同じ向きで裏返っている場合や、判別しづらい用紙では見逃すことがあります。警告で給紙を止めたり、画像を自動で入れ替えたりすることはありません。</p>
     <nav><a href="run.json">処理と判定の記録</a></nav></section>
     <section><h2>保存結果</h2><p>{storage_summary}</p>

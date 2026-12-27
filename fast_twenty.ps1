@@ -1,10 +1,31 @@
-[CmdletBinding(DefaultParameterSetName='Check')]
+[CmdletBinding(DefaultParameterSetName='Legacy',PositionalBinding=$false)]
 param(
- [Parameter(Mandatory=$true,ParameterSetName='Scan')][switch]$ScanTwenty,
- [Parameter(ParameterSetName='Scan')][string]$ResumeFrom,
+ [Parameter(ParameterSetName='Legacy')][switch]$ScanTwenty,
+ [Parameter(ParameterSetName='Legacy')][string]$ResumeFrom,
+ [Parameter(ParameterSetName='Scan')][switch]$Scan,
+ [Parameter(ParameterSetName='Scan')][string]$Sheets,
+ [Parameter(ParameterSetName='Scan')][switch]$AllSheets,
+ [Parameter(ParameterSetName='Legacy')]
+ [Parameter(ParameterSetName='Scan')][string]$GuiRun,
  [Parameter(Mandatory=$true,ParameterSetName='Archive')][string]$ReplayRun
 )
 $ErrorActionPreference='Stop'
+# No switches means preflight only. Validate before touching the runtime.
+$acquire=$ScanTwenty -or $Scan
+if($PSCmdlet.ParameterSetName -eq 'Scan'){
+ $hasCount=$PSBoundParameters.ContainsKey('Sheets')
+ $hasAll=$PSBoundParameters.ContainsKey('AllSheets')
+ if(!$Scan -or $hasCount -eq $hasAll -or ($hasAll -and !$AllSheets) -or
+    ($hasCount -and ($Sheets -cnotmatch '^[1-9][0-9]{0,2}\z' -or [int]$Sheets -gt 500))){
+   [Console]::Error.WriteLine('Use -Scan with either -Sheets 1..500 or -AllSheets.')
+   exit 2
+ }
+}
+if($PSBoundParameters.ContainsKey('GuiRun') -and
+   (!$acquire -or $PSBoundParameters.ContainsKey('ResumeFrom') -or $GuiRun -cnotmatch '^scan_[0-9]{8}_[0-9]{6}_[0-9]{6}\z')){
+ [Console]::Error.WriteLine('Invalid reserved scan.')
+ exit 2
+}
 if($PSCmdlet.ParameterSetName -eq 'Archive' -and $ReplayRun -cnotmatch '^(scan|sim)_\d{8}_\d{6}_\d{6}\z'){
  [Console]::Error.WriteLine('Specify a local recording ID.')
  exit 2
@@ -46,14 +67,19 @@ try {
    if((Get-Process 'PFU.PaperStream.Capture','fjictwsv' -ErrorAction SilentlyContinue) -or (Get-Process FjLaunch -ErrorAction SilentlyContinue | Where-Object {$_.MainWindowHandle -ne [IntPtr]::Zero})){
      throw 'Other scanner application is open.'
    }
-   if(!$ScanTwenty){Write-Output 'Check only. No feed. Profiles and runtime match.';return}
+   if(!$acquire){Write-Output 'Check only. No feed. Profiles and runtime match.';return}
  }
- $operation=@(if($ScanTwenty){'ScanTwenty'}else{'Archive';'--recording';$ReplayRun})
+ $operation=@(if($acquire){'ScanTwenty'}else{'Archive';'--recording';$ReplayRun})
+ if($Scan){
+   if($AllSheets){$operation+='--all-sheets'}
+   else{$operation+=@('--sheets',$Sheets)}
+ }
+ if($GuiRun){$operation+=@('--gui-run',$GuiRun)}
  if($ResumeFrom){
    $operation+=@('--resume-from',$ResumeFrom)
    $env:FI_CONFIRMED_REACQUISITION=$ResumeFrom
  }
- if($ScanTwenty){$env:FI_LOCAL_TWENTY='once'}
+ if($acquire){$env:FI_LOCAL_TWENTY='once'}
  $watch=[Diagnostics.Stopwatch]::StartNew()
  $failure='Check the feeder and use verify_fast.py --list before another attempt. No automatic retry.'
  & $py -B -X utf8 -u (Join-Path $PSScriptRoot 'fast_batch.py') @operation 2>$null
